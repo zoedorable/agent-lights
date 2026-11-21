@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+.venv/
+# the only dependency is the test runner; no lock file is kept
+uv.lock
+# a local build of the app
+/AgentLight

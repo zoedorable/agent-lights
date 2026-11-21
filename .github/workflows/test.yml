@@ -1,0 +1,48 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Syntax with the stock bash 3.2
+        run: for s in hook.sh install.sh uninstall.sh; do /bin/bash -n "$s"; done
+      - name: shellcheck
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          shellcheck hook.sh install.sh uninstall.sh
+      - name: Tests with the stock bash 3.2 first on PATH
+        run: |
+          mkdir -p "$RUNNER_TEMP/bash3"
+          ln -sf /bin/bash "$RUNNER_TEMP/bash3/bash"
+          export PATH="$RUNNER_TEMP/bash3:$PATH"
+          bash -c '[ "${BASH_VERSINFO[0]}" = 3 ]'
+          uv run pytest -q
+      - name: Tests with Homebrew bash 5 first on PATH
+        run: |
+          brew list bash >/dev/null 2>&1 || brew install bash
+          export PATH="$(brew --prefix)/bin:$PATH"
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
+          for s in hook.sh install.sh uninstall.sh; do bash -n "$s"; done
+          uv run pytest -q
+
+  ubuntu:
+    # the hook, the push and the installer without the app; the app tests skip themselves off macOS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Tests
+        run: uv run pytest -q

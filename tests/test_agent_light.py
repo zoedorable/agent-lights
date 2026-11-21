@@ -1,0 +1,997 @@
+"""Agent light (README.md): hook.sh, the installer's settings merge and state dir, the menu bar app's --selftest.
+
+Everything runs in tmp dirs: HOME and AGENT_LIGHT_DIR point there, CLAUDE_CONFIG_DIR is unset, and a stand-in
+launchctl that only records comes first on PATH (a test fails if anything called it). No LaunchAgent, no real
+settings file. Run with plain `pytest` from the repo root.
+"""
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK = ROOT / "hook.sh"
+SCRIPTS = ("hook.sh", "install.sh", "uninstall.sh")
+PARSERS = ["python3"] + (["plutil"] if shutil.which("plutil") else [])
+MARKER = ".agent-light"
+
+
+@pytest.fixture
+def env(tmp_path):
+    (tmp_path / "home").mkdir()
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    calls = tmp_path / "launchctl-calls.txt"
+    (bin_ / "launchctl").write_text(f"#!/bin/sh\necho \"$*\" >> '{calls}'\nexit 1\n")
+    (bin_ / "launchctl").chmod(0o755)
+    e = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_LIGHT_") and k != "CLAUDE_CONFIG_DIR"}
+    e.update(HOME=str(tmp_path / "home"), PATH=f"{bin_}:{os.environ['PATH']}", AGENT_LIGHT_DIR=str(tmp_path / "state"),
+             AGENT_LIGHT_KEY="cc-test", AGENT_LIGHT_PUSH_CMD="", AGENT_LIGHT_CLEAR_CMD="")
+    yield e
+    assert not calls.exists(), "launchctl was called: " + calls.read_text()
+
+
+def stand_in(env, name, body):
+    """A command of that name first on the test's PATH, a /bin/sh script."""
+    p = Path(env["PATH"].split(":")[0]) / name
+    p.write_text(f"#!/bin/sh\n{body}\n")
+    p.chmod(0o755)
+    return p
+
+
+def hook(env, event, stdin, cwd=None, **extra):
+    """Runs hook.sh; it must return fast (the waiter is detached), print nothing and exit 0."""
+    t = time.monotonic()
+    data = stdin if isinstance(stdin, str) else json.dumps(stdin)
+    r = subprocess.run(["bash", str(HOOK), event], input=data, capture_output=True, text=True,
+                       env={**env, **extra}, timeout=10, cwd=cwd)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    assert time.monotonic() - t < 1.5
+    return r
+
+
+def sdir(env):
+    return Path(env["AGENT_LIGHT_DIR"])
+
+
+def state(env, sid):
+    p = sdir(env) / f"{sid}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def wait_for(cond, seconds=5.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+
+@pytest.mark.parametrize("parser", PARSERS)
+def test_events_write_and_remove(env, parser):
+    s = {"session_id": "abc-123", "cwd": "/Users/x/repos/my-project", "hook_event_name": "Stop"}
+    for event in ("working", "waiting", "done"):
+        hook(env, event, s, AGENT_LIGHT_JSON=parser)
+        got = state(env, "abc-123")
+        assert got["state"] == event and got["label"] == "my-project" and abs(got["since"] - time.time()) < 5
+        assert set(got) == {"state", "since", "label"}
+    hook(env, "end", s, AGENT_LIGHT_JSON=parser)
+    assert state(env, "abc-123") is None
+    assert not [p for p in sdir(env).iterdir() if p.name.startswith(".")]  # no temp file left
+
+
+@pytest.mark.parametrize("parser", PARSERS)
+def test_label_escaping_and_odd_session_id(env, parser):
+    hook(env, "done", {"session_id": "../a/b c", "cwd": '/tmp/my "repo"\\x/'}, AGENT_LIGHT_JSON=parser)
+    files = [p.name for p in sdir(env).glob("*.json")]
+    assert files == ["___a_b_c.json"]  # every character outside [A-Za-z0-9_-] is _
+    assert json.loads((sdir(env) / files[0]).read_text())["label"] == 'my "repo"\\x'
+
+
+@pytest.mark.parametrize("stdin", ["", "not json", "[1,2]", '{"cwd": "/a"}', '{"session_id": "///"}'])
+def test_bad_or_empty_stdin(env, stdin):
+    hook(env, "working", stdin, AGENT_LIGHT_JSON="python3")
+    hook(env, "working", stdin)
+    assert not list(sdir(env).glob("*.json"))
+
+
+def test_missing_stdin_and_unknown_event(env):
+    r = subprocess.run(["bash", str(HOOK), "done"], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=10)
+    assert (r.returncode, r.stdout) == (0, b"")
+    hook(env, "bogus", {"session_id": "s"})
+    hook(env, "", {"session_id": "s"})
+    assert not list(sdir(env).glob("*.json"))
+
+
+def test_no_cwd_gives_a_label(env):
+    hook(env, "done", {"session_id": "s"})
+    assert state(env, "s")["label"] == "session"
+
+
+def test_repeated_state_keeps_since_and_waiting_after_done_restarts_it(env):
+    p = sdir(env)
+    hook(env, "working", {"session_id": "s"})
+    (p / "s.json").write_text('{"state":"waiting","since":1000000000,"label":"x"}\n')
+    hook(env, "waiting", {"session_id": "s", "cwd": "/x"})  # a second Notification
+    assert state(env, "s")["since"] == 1000000000
+    (p / "s.json").write_text('{"state":"done","since":1000000000,"label":"x"}\n')
+    hook(env, "waiting", {"session_id": "s", "cwd": "/x"})  # the waiting timer starts when waiting began
+    assert state(env, "s")["state"] == "waiting" and abs(state(env, "s")["since"] - time.time()) < 5
+    hook(env, "working", {"session_id": "s", "cwd": "/x"})
+    assert state(env, "s")["since"] > 1000000000
+
+
+# reading the hook's input (L1, L2, M2)
+
+@pytest.mark.parametrize("parser", PARSERS)
+def test_large_input_read_whole_and_fast(env, parser):
+    """A tool output of several MB before session_id: read whole (not cut off by a timeout) and within hook()'s
+    time limit."""
+    big = {"tool_response": {"stdout": "x" * 5_000_000}, "session_id": "big", "cwd": "/a/b/proj"}
+    hook(env, "working", big, AGENT_LIGHT_JSON=parser)
+    assert state(env, "big")["label"] == "proj"
+    assert not [p for p in sdir(env).iterdir() if p.name.startswith(".")]  # the copy of the input is gone
+
+
+def test_stdin_that_never_closes(env):
+    """Claude Code always closes stdin; if it did not, the hook would still return after about 2 s, with what had
+    arrived by then."""
+    p = subprocess.Popen(["bash", str(HOOK), "waiting"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, env=env)
+    t = time.monotonic()
+    try:
+        p.stdin.write(b'{"session_id": "open", "cwd": "/x/y"}')
+        p.stdin.flush()
+        assert p.wait(timeout=8) == 0
+        assert time.monotonic() - t < 4
+    finally:
+        p.stdin.close()
+        p.kill()
+    assert state(env, "open")["state"] == "waiting"
+
+
+@pytest.mark.parametrize("parser", PARSERS)
+def test_hook_input_on_stdin_never_on_a_command_line(env, tmp_path, parser):
+    real = shutil.which(parser)
+    argv = tmp_path / "argv.txt"
+    stand_in(env, parser, f"printf '%s\\n' \"$@\" >> '{argv}'\nexec '{real}' \"$@\"")
+    hook(env, "done", {"session_id": "canary-7f3e", "cwd": "/x/secret-folder", "prompt": "a secret prompt"},
+         AGENT_LIGHT_JSON=parser)
+    assert state(env, "canary-7f3e")["label"] == "secret-folder"  # parsed through the stand-in, from stdin
+    seen = argv.read_text()
+    assert seen and "canary" not in seen and "secret" not in seen
+
+
+def test_files_are_private_whatever_the_umask(env):
+    d = sdir(env)
+    r = subprocess.run(["bash", str(HOOK), "done"], input="no json", capture_output=True, text=True, env=env,
+                       timeout=10, umask=0o022)
+    assert r.returncode == 0
+    r = subprocess.run(["bash", str(HOOK), "done"], input='{"session_id": "s"}', capture_output=True, text=True,
+                       env=env, timeout=10, umask=0o022)
+    assert r.returncode == 0
+    assert d.stat().st_mode & 0o777 == 0o700
+    for name in ("hook.log", "s.json"):
+        assert (d / name).stat().st_mode & 0o777 == 0o600, name
+
+
+# the pushes
+
+def push_env(env, tmp_path, after="1"):
+    log = tmp_path / "pushes.txt"
+    return {**env, "AGENT_LIGHT_PUSH_AFTER": after,
+            "AGENT_LIGHT_PUSH_CMD": f"echo push {{key}} >> '{log}'",
+            "AGENT_LIGHT_CLEAR_CMD": f"echo clear {{key}} >> '{log}'"}, log
+
+
+def lines(log):
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_push_after_delay_then_clear_once(env, tmp_path):
+    e, log = push_env(env, tmp_path)
+    hook(e, "done", {"session_id": "s"})
+    assert lines(log) == []  # not before the delay
+    assert wait_for(lambda: lines(log) == ["push cc-test-s"])
+    assert (sdir(env) / "s.pushed").exists()
+    # done turning into waiting is a new stretch: done's push is taken back, waiting's goes out after its own delay
+    hook(e, "waiting", {"session_id": "s"})
+    assert wait_for(lambda: lines(log) == ["push cc-test-s", "clear cc-test-s"], seconds=0.8)
+    assert wait_for(lambda: lines(log) == ["push cc-test-s", "clear cc-test-s", "push cc-test-s"])
+    hook(e, "waiting", {"session_id": "s"})  # a later notification: no second push
+    time.sleep(1.5)
+    assert len(lines(log)) == 3
+    hook(e, "working", {"session_id": "s"})
+    assert wait_for(lambda: lines(log)[3:] == ["clear cc-test-s"])
+    hook(e, "working", {"session_id": "s"})
+    hook(e, "end", {"session_id": "s"})
+    time.sleep(0.5)
+    assert len(lines(log)) == 4
+
+
+def test_end_after_push_clears(env, tmp_path):
+    e, log = push_env(env, tmp_path)
+    hook(e, "waiting", {"session_id": "s"})
+    assert wait_for(lambda: lines(log) == ["push cc-test-s"])
+    hook(e, "end", {"session_id": "s"})
+    assert wait_for(lambda: lines(log) == ["push cc-test-s", "clear cc-test-s"])
+
+
+def test_each_session_its_own_key_and_clear(env, tmp_path):
+    e, log = push_env(env, tmp_path)
+    hook(e, "waiting", {"session_id": "aaaa1111-x"})
+    hook(e, "done", {"session_id": "bbbb2222-y"})
+    assert wait_for(lambda: sorted(lines(log)) == ["push cc-test-aaaa1111", "push cc-test-bbbb2222"])
+    hook(e, "working", {"session_id": "aaaa1111-x"})
+    assert wait_for(lambda: lines(log)[2:] == ["clear cc-test-aaaa1111"])
+    time.sleep(0.5)
+    assert len(lines(log)) == 3 and (sdir(env) / "bbbb2222-y.pushed").exists()
+    hook(e, "working", {"session_id": "bbbb2222-y"})
+    assert wait_for(lambda: lines(log)[2:] == ["clear cc-test-aaaa1111", "clear cc-test-bbbb2222"])
+
+
+def test_waiters_for_one_stretch_push_once(env, tmp_path):
+    """Several waiters for the same session and stretch (two hooks in the same second): one push."""
+    e, log = push_env(env, tmp_path)
+    d = sdir(env)
+    d.mkdir()
+    since = int(time.time())
+    (d / "s.json").write_text(f'{{"state":"waiting","since":{since},"label":"x"}}\n')
+    waiters = [subprocess.Popen(["bash", str(HOOK), "_wait", "s", "waiting", str(since), "1", "x"], env=e,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+               for _ in range(8)]
+    assert [w.wait(timeout=10) for w in waiters] == [0] * 8
+    assert lines(log) == ["push cc-test-s"]
+
+
+def test_push_marker_never_written_through_a_link(env, tmp_path):
+    e, log = push_env(env, tmp_path)
+    d = sdir(env)
+    d.mkdir()
+    target = tmp_path / "elsewhere"
+    (d / "s.pushed").symlink_to(target)
+    since = int(time.time())
+    (d / "s.json").write_text(f'{{"state":"done","since":{since},"label":"x"}}\n')
+    r = subprocess.run(["bash", str(HOOK), "_wait", "s", "done", str(since), "1", "x"], env=e, timeout=10)
+    assert r.returncode == 0 and lines(log) == [] and not target.exists()
+
+
+def placeholder_env(env, tmp_path, **delays):
+    """A push command with two quote layers, as an ssh command has: the outer double quotes for the local shell, the
+    inner single quotes for a second shell; one line per value."""
+    log = tmp_path / "pushes.txt"
+    return {**env, **delays,
+            "AGENT_LIGHT_PUSH_CMD": "/bin/sh -c \"printf '%s|' {key} '{title}' '{label}' {priority}\""
+                                    f" >> '{log}' && echo >> '{log}'",
+            "AGENT_LIGHT_CLEAR_CMD": f"echo clear {{key}} >> '{log}'"}, log
+
+
+def test_two_kinds_own_delays_titles_and_priorities(env, tmp_path):
+    e, log = placeholder_env(env, tmp_path, AGENT_LIGHT_PUSH_AFTER_WAITING="1", AGENT_LIGHT_PUSH_AFTER_DONE="3",
+                             AGENT_LIGHT_PUSH_AFTER="100")  # the kind's own key wins over AGENT_LIGHT_PUSH_AFTER
+    hook(e, "waiting", {"session_id": "w", "cwd": "/Users/x/repos/my-project"})
+    hook(e, "done", {"session_id": "d", "cwd": "/Users/x/notes"})
+    assert wait_for(lambda: lines(log) == ["cc-test-w|Needs input|my-project|1|"])
+    time.sleep(0.8)
+    assert len(lines(log)) == 1  # done's own delay is longer
+    assert wait_for(lambda: lines(log)[1:] == ["cc-test-d|Finished|notes|0|"])
+
+
+@pytest.mark.parametrize("off,on", [("WAITING", "done"), ("DONE", "waiting")])
+def test_one_kind_turned_off(env, tmp_path, off, on):
+    e, log = push_env(env, tmp_path)
+    e[f"AGENT_LIGHT_PUSH_AFTER_{off}"] = "0"
+    hook(e, "waiting", {"session_id": "w"})
+    hook(e, "done", {"session_id": "d"})
+    assert wait_for(lambda: lines(log) == [f"push cc-test-{on[0]}"])
+    time.sleep(1)
+    assert len(lines(log)) == 1
+
+
+def _processes():
+    return subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "command="], capture_output=True, text=True).stdout
+
+
+def _waiter_delay(sid):
+    """The seconds a detached waiter for `sid` sleeps (its last but one argument), then it is stopped."""
+    out = _processes()
+    found = [ln.split() for ln in out.splitlines() if f" _wait {sid} " in ln]
+    for f in found:  # the waiter first (so it never wakes up and pushes), then its orphaned sleep
+        kids = subprocess.run(["pgrep", "-P", f[0]], capture_output=True, text=True).stdout.split()
+        subprocess.run(["kill", f[0], *kids], capture_output=True)
+    assert len(found) == 1, out
+    return int(found[0][-2])
+
+
+def test_default_delays_300_and_600(env, tmp_path):
+    e, _ = push_env(env, tmp_path)
+    del e["AGENT_LIGHT_PUSH_AFTER"]
+    tag = f"t{os.getpid()}"
+    hook(e, "waiting", {"session_id": f"{tag}w"})
+    hook(e, "done", {"session_id": f"{tag}d"})
+    assert wait_for(lambda: f"_wait {tag}d " in _processes())
+    assert (_waiter_delay(f"{tag}w"), _waiter_delay(f"{tag}d")) == (300, 600)
+    hook({**e, "AGENT_LIGHT_PUSH_AFTER": "42"}, "waiting", {"session_id": f"{tag}v"})  # one key for both kinds
+    assert wait_for(lambda: f"_wait {tag}v " in _processes())
+    assert _waiter_delay(f"{tag}v") == 42
+
+
+@pytest.mark.parametrize("folder,want", [
+    ("my-project", "my-project"),
+    ("Café's repo (old)", "Caf-s-repo-old-"),
+    ("-rf", "rf"),  # never a leading -, so the receiving command cannot take it for an option
+    ("x" * 50, "x" * 40),
+    ("ü", "session"),
+    (".dotfiles", ".dotfiles"),
+])
+def test_label_reduced_for_the_push(env, tmp_path, folder, want):
+    e, log = placeholder_env(env, tmp_path, AGENT_LIGHT_PUSH_AFTER="1")
+    hook(e, "done", {"session_id": "s", "cwd": f"/Users/x/{folder}"})
+    assert wait_for(lambda: lines(log) == [f"cc-test-s|Finished|{want}|0|"])
+    assert state(env, "s")["label"] == folder  # the menu keeps the real name
+
+
+@pytest.mark.parametrize("folder,want", [("a'; touch pwned; '", "a-touch-pwned-"),
+                                         ("$(touch pwned)", "touch-pwned-"),
+                                         ('`touch pwned`"', "touch-pwned-")])
+def test_folder_name_cannot_inject(env, tmp_path, folder, want):
+    e, log = placeholder_env(env, tmp_path, AGENT_LIGHT_PUSH_AFTER="1")
+    work = tmp_path / "work"
+    work.mkdir()
+    hook(e, "waiting", {"session_id": "s", "cwd": f"/tmp/{folder}"}, cwd=str(work))
+    assert wait_for(lambda: lines(log) == [f"cc-test-s|Needs input|{want}|1|"])
+    assert not list(work.iterdir()) and not (tmp_path / "pwned").exists() and not Path("pwned").exists()
+
+
+def test_no_push_when_state_or_since_changed(env, tmp_path):
+    e, log = push_env(env, tmp_path, after="2")
+    hook(e, "done", {"session_id": "a"})
+    hook(e, "done", {"session_id": "b"})
+    hook(e, "done", {"session_id": "c"})
+    hook(e, "working", {"session_id": "a"})  # the user is back: state changed
+    p = sdir(env)
+    c = json.loads((p / "c.json").read_text())
+    (p / "c.json").write_text(json.dumps({**c, "since": c["since"] + 1}, separators=(",", ":")))  # same state, new since
+    time.sleep(3.5)
+    assert lines(log) == ["push cc-test-b"]  # b only
+    assert not (p / "a.pushed").exists() and (p / "b.pushed").exists() and not (p / "c.pushed").exists()
+
+
+@pytest.mark.parametrize("switch", [{"AGENT_LIGHT_PUSH_AFTER": "0"}, {"AGENT_LIGHT_PUSH_CMD": ""}])
+def test_push_disabled(env, tmp_path, switch):
+    e, log = push_env(env, tmp_path)
+    hook({**e, **switch}, "waiting", {"session_id": "s"})
+    time.sleep(1.8)
+    assert lines(log) == [] and state(env, "s")["state"] == "waiting"
+
+
+UUID = "4F1A2B3C-dead-beef-0000-111122223333"
+
+
+@pytest.mark.parametrize("key,sid,want", [
+    ("Café's MacBook_Pro.local", UUID, "cafs-macbook-pro-local-4f1a2b3c"),
+    ("CC-" + "x" * 40, UUID, "cc-" + "x" * 20 + "-4f1a2b3c"),  # the machine's part shortened to 23, 32 in all
+    ("CC-" + "x" * 40, "s", "cc-" + "x" * 27 + "-s"),
+    ("a" * 22 + "-b", UUID, "a" * 22 + "-4f1a2b3c"),  # cut at 23, its trailing - dropped
+    ("!!!", UUID, "cc-4f1a2b3c"),
+    ("cc-mac", "Ab_C", "cc-mac-ab-c"),
+])
+def test_key_substitution_and_sanitising(env, tmp_path, key, sid, want):
+    e, log = push_env(env, tmp_path)
+    hook({**e, "AGENT_LIGHT_KEY": key}, "done", {"session_id": sid})
+    assert wait_for(lambda: lines(log) == [f"push {want}"])
+    assert len(want) <= 32
+
+
+def test_default_key_is_short_hostname(env, tmp_path):
+    e, log = push_env(env, tmp_path)
+    del e["AGENT_LIGHT_KEY"]
+    hook(e, "done", {"session_id": UUID})
+    assert wait_for(lambda: len(lines(log)) == 1)
+    key = lines(log)[0].split()[1]
+    assert key.startswith("cc-") and key.endswith("-4f1a2b3c") and len(key) <= 32
+    assert set(key) <= set("abcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def test_unwritable_state_dir(env, tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        for d in (ro, ro / "sub"):
+            hook({**env, "AGENT_LIGHT_DIR": str(d)}, "done", {"session_id": "s", "cwd": "/a"})
+            hook({**env, "AGENT_LIGHT_DIR": str(d)}, "end", {"session_id": "s"})
+    finally:
+        ro.chmod(0o700)
+    hook({**env, "AGENT_LIGHT_DIR": "/dev/null/x"}, "working", {"session_id": "s"})
+
+
+def test_config_file_parsed_not_sourced(env, tmp_path):
+    e = {k: v for k, v in env.items() if k not in ("AGENT_LIGHT_PUSH_CMD", "AGENT_LIGHT_CLEAR_CMD", "AGENT_LIGHT_KEY")}
+    d = sdir(env)
+    d.mkdir()
+    canary, log = tmp_path / "x", tmp_path / "pushes.txt"
+    (d / "config").write_text(
+        f"# comment\n$(touch {canary})\nAGENT_LIGHT_KEY=$(touch {canary})\n`touch {canary}`\n"
+        f"AGENT_LIGHT_PUSH_AFTER=1\nAGENT_LIGHT_PUSH_CMD=echo \"push {{key}}\" >> '{log}'\n"
+        f"AGENT_LIGHT_CLEAR_CMD=echo clear {{key}} >> '{log}'")  # no newline at the end
+    hook(e, "done", {"session_id": "s"})
+    assert wait_for(lambda: len(lines(log)) == 1)
+    assert lines(log)[0].startswith("push touch-")  # the key's text, taken literally and sanitised
+    hook(e, "working", {"session_id": "s"})
+    assert wait_for(lambda: len(lines(log)) == 2 and lines(log)[1].startswith("clear "))
+    assert not canary.exists()
+    # the environment wins over the file
+    hook({**e, "AGENT_LIGHT_PUSH_AFTER": "0"}, "done", {"session_id": "t"})
+    time.sleep(1.5)
+    assert len(lines(log)) == 2
+
+
+def test_environment_wins_also_when_empty(env, tmp_path):
+    """config() tells a key set to the empty string from one not set at all, without eval."""
+    e = {k: v for k, v in env.items() if k not in ("AGENT_LIGHT_PUSH_CMD", "AGENT_LIGHT_CLEAR_CMD")}
+    d, log = sdir(env), tmp_path / "pushes.txt"
+    d.mkdir()
+    (d / "config").write_text(f"AGENT_LIGHT_PUSH_AFTER=1\nAGENT_LIGHT_PUSH_CMD=echo push {{key}} >> '{log}'\n")
+    hook({**e, "AGENT_LIGHT_PUSH_CMD": ""}, "done", {"session_id": "s"})
+    time.sleep(1.8)
+    assert lines(log) == []
+    hook({**e, "AGENT_LIGHT_KEY": "$(touch x)`touch y`\"'"}, "done", {"session_id": "t"}, cwd=str(tmp_path))
+    assert wait_for(lambda: lines(log) == ["push touch-xtouch-y-t"])
+    assert not (tmp_path / "x").exists() and not (tmp_path / "y").exists()
+
+
+def test_hook_has_no_eval():
+    code = [ln for ln in HOOK.read_text().splitlines() if not ln.lstrip().startswith("#")]
+    assert not [ln for ln in code if re.search(r"\beval\b", ln)]
+
+
+# cleanup in the state dir (M1)
+
+def _old_files(d):
+    old = time.time() - 25 * 3600
+    for name in ("old.json", "old.pushed", ".old.tmp.1"):
+        (d / name).write_text('{"state":"done","since":1,"label":"x"}')
+        os.utime(d / name, (old, old))
+    (d / "fresh.json").write_text('{"state":"done","since":1,"label":"x"}')
+
+
+def test_stale_files_removed_in_a_marked_dir(env):
+    d = sdir(env)
+    d.mkdir()
+    (d / MARKER).write_text("x\n")
+    _old_files(d)
+    hook(env, "working", {"session_id": "s"})
+    assert sorted(p.name for p in d.iterdir()) == [MARKER, "fresh.json", "s.json"]
+
+
+def test_stale_files_kept_in_an_unmarked_dir(env):
+    d = sdir(env)
+    d.mkdir()
+    _old_files(d)
+    (d / MARKER).symlink_to(d / "fresh.json")  # a link is not the marker
+    hook(env, "working", {"session_id": "s"})
+    assert sorted(p.name for p in d.iterdir()) == [".agent-light", ".old.tmp.1", "fresh.json", "old.json",
+                                                   "old.pushed", "s.json"]
+
+
+def test_log_is_capped(env):
+    d = sdir(env)
+    d.mkdir()
+    (d / "hook.log").write_text("x" * 100 + "\n" * 1 + ("line\n" * 20000))
+    hook(env, "working", "")
+    assert (d / "hook.log").stat().st_size < 65536 and "no session_id" in (d / "hook.log").read_text()
+
+
+# installer and uninstaller: the settings merge (--settings-only), the hook copy, config and state dir (--no-app);
+# never a build or a LaunchAgent
+
+def run(env, script, *args):
+    return subprocess.run(["bash", str(ROOT / script), *args], capture_output=True, text=True, env=env, timeout=30)
+
+
+def install(env, *args, script="install.sh"):
+    r = run(env, script, "--settings-only", *args)
+    assert r.returncode == 0, r.stderr
+    return r
+
+
+def install_no_app(env, *args):
+    r = run(env, "install.sh", "--no-app", *(args or ("--claude-dir", f"{env['HOME']}/.claude-t")))
+    assert r.returncode == 0, r.stderr
+    return r
+
+
+def uninstall(env, *args):
+    r = run(env, "uninstall.sh", *args)
+    assert r.returncode == 0, r.stderr
+    return r
+
+
+def cmd(env, arg):
+    return f"{env['AGENT_LIGHT_DIR']}/hook.sh {arg}"
+
+
+def test_install_into_empty_dir(env, tmp_path):
+    claude = tmp_path / "home/.claude-x"
+    install(env, "--claude-dir", str(claude))
+    data = json.loads((claude / "settings.json").read_text())
+    want = {"UserPromptSubmit": "working", "PostToolUse": "working", "Notification": "waiting", "Stop": "done",
+            "SessionEnd": "end"}
+    ask = {"matcher": "permission_prompt|elicitation_dialog"}  # the idle notification never turns green into red
+    assert data == {"hooks": {e: [{**(ask if e == "Notification" else {}),
+                                   "hooks": [{"type": "command", "command": cmd(env, a)}]}] for e, a in want.items()}}
+    assert not list(claude.glob("*.bak"))  # nothing to back up
+    assert (claude / "settings.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_install_default_dir_is_home_claude(env, tmp_path):
+    install(env)
+    assert "Stop" in json.loads((tmp_path / "home/.claude/settings.json").read_text())["hooks"]
+
+
+def test_claude_config_dir_is_the_default_when_set(env, tmp_path):
+    cfg = tmp_path / "cfg"
+    e = {**env, "CLAUDE_CONFIG_DIR": str(cfg)}
+    install(e)
+    assert "Stop" in json.loads((cfg / "settings.json").read_text())["hooks"]
+    assert not (tmp_path / "home/.claude").exists()
+    install(e, script="uninstall.sh")
+    assert json.loads((cfg / "settings.json").read_text()) == {}
+
+
+EXISTING = {
+    "model": "opus",
+    "permissions": {"allow": ["Bash(ls:*)"], "deny": []},
+    "hooks": {
+        "Stop": [{"hooks": [{"type": "command", "command": "afplay /System/Library/Sounds/Glass.aiff"}]}],
+        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]}],
+        "Notification": [{"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "say hi"}]}],
+    },
+    "env": {"X": "ü", "N": 1.5},
+    "statusLine": {"type": "command", "command": "x"},
+}
+
+
+def test_merge_keeps_everything_else_idempotent_and_uninstall_restores(env, tmp_path):
+    a, b = tmp_path / "home/.claude", tmp_path / "home/.claude-b"
+    a.mkdir()
+    (a / "settings.json").write_text(json.dumps(EXISTING, indent=4, ensure_ascii=False))
+    (a / "settings.json").chmod(0o644)
+    install(env, "--claude-dir", str(a), "--claude-dir", str(b))
+    data = json.loads((a / "settings.json").read_text())
+    assert list(data) == list(EXISTING) and {k: data[k] for k in data if k != "hooks"} == \
+        {k: EXISTING[k] for k in EXISTING if k != "hooks"}
+    assert data["hooks"]["Stop"][0] == EXISTING["hooks"]["Stop"][0] and len(data["hooks"]["Stop"]) == 2
+    assert data["hooks"]["PreToolUse"] == EXISTING["hooks"]["PreToolUse"]
+    assert data["hooks"]["Notification"][1] == {"matcher": "permission_prompt|elicitation_dialog",
+                                                "hooks": [{"type": "command", "command": cmd(env, "waiting")}]}
+    backups = list(a.glob("settings.json.agent-light-*.bak"))
+    assert len(backups) == 1 and json.loads(backups[0].read_text()) == EXISTING
+    assert (a / "settings.json").stat().st_mode & 0o777 == 0o644
+    assert json.loads((b / "settings.json").read_text())["hooks"]["SessionEnd"][0]["hooks"][0]["command"] == cmd(env, "end")
+    # second run: nothing added, no new backup
+    before = (a / "settings.json").read_bytes()
+    r = install(env, "--claude-dir", str(a))
+    assert "unchanged" in r.stdout and (a / "settings.json").read_bytes() == before
+    assert len(list(a.glob("*.bak"))) == 1
+    # uninstall, likely within the same second: the previous hook lists come back, empty ones it made go, and the
+    # second backup gets a name of its own
+    install(env, "--claude-dir", str(a), "--claude-dir", str(b), script="uninstall.sh")
+    assert json.loads((a / "settings.json").read_text()) == EXISTING
+    assert json.loads((b / "settings.json").read_text()) == {}
+    assert len(list(a.glob("*.bak"))) == 2
+    install(env, "--claude-dir", str(a), script="uninstall.sh")  # again: no change
+    assert len(list(a.glob("*.bak"))) == 2
+
+
+def test_backup_never_overwrites_a_file(env, tmp_path):
+    """Every backup name the next seconds could give is taken, by an older backup or by a link to a file that must
+    not change: the merge takes a free name with a counter and leaves them all as they were."""
+    a = tmp_path / "home/.claude"
+    a.mkdir()
+    (a / "settings.json").write_text('{"model": "opus"}')
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    now, taken = time.time(), []
+    for dt in range(-1, 8):
+        p = a / f"settings.json.agent-light-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now + dt))}.bak"
+        if dt % 2:
+            p.symlink_to(victim)
+        else:
+            p.write_text("older backup")
+        taken.append(p)
+    install(env, "--claude-dir", str(a))
+    assert victim.read_text() == "keep"
+    assert all(p.is_symlink() or p.read_text() == "older backup" for p in taken)
+    new = [p for p in a.glob("*.bak") if p not in taken]
+    assert len(new) == 1 and new[0].name.endswith("-1.bak") and new[0].read_text() == '{"model": "opus"}'
+
+
+def test_merge_through_symlink_and_bad_json(env, tmp_path):
+    real, link = tmp_path / "dotfiles/settings.json", tmp_path / "home/.claude/settings.json"
+    real.parent.mkdir()
+    link.parent.mkdir()
+    real.write_text("{}")
+    link.symlink_to(real)
+    install(env, "--claude-dir", str(link.parent))
+    assert link.is_symlink() and "Stop" in json.loads(real.read_text())["hooks"]
+    bad = tmp_path / "home/.claude-bad"
+    bad.mkdir()
+    (bad / "settings.json").write_text("{not json")
+    r = run(env, "install.sh", "--settings-only", "--claude-dir", str(bad))
+    assert r.returncode != 0 and "not changed" in r.stderr and (bad / "settings.json").read_text() == "{not json"
+
+
+def test_print_writes_nothing(env, tmp_path):
+    r = install(env, "--print")
+    block = json.loads(r.stdout)
+    assert list(block["hooks"]) == ["UserPromptSubmit", "PostToolUse", "Notification", "Stop", "SessionEnd"]
+    assert not (tmp_path / "home/.claude").exists()
+
+
+def test_plist_cannot_be_broken_by_the_path(env, tmp_path):
+    odd = tmp_path / "a&b<c>\"d'e ]]>"
+    r = run({**env, "AGENT_LIGHT_DIR": str(odd)}, "install.sh", "--print-plist")
+    assert r.returncode == 0, r.stderr
+    assert plistlib.loads(r.stdout.encode()) == {
+        "Label": "io.github.agent-light", "ProgramArguments": [f"{odd}/AgentLight"],
+        "EnvironmentVariables": {"AGENT_LIGHT_DIR": str(odd)}, "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False}, "ProcessType": "Interactive", "StandardErrorPath": f"{odd}/app.log"}
+    assert not odd.exists() and not (tmp_path / "home/Library").exists()
+    if shutil.which("plutil"):
+        f = tmp_path / "agent.plist"
+        f.write_text(r.stdout)
+        assert subprocess.run(["plutil", "-lint", str(f)], capture_output=True).returncode == 0
+
+
+def test_scripts_parse():
+    for s in SCRIPTS:
+        subprocess.run(["bash", "-n", str(ROOT / s)], check=True)
+
+
+def test_scripts_executable():
+    # git keeps the working tree's bit; committed as 100644 they would not run
+    for s in SCRIPTS:
+        assert (ROOT / s).stat().st_mode & 0o111 == 0o111, s
+
+
+@pytest.mark.parametrize("script,first,last", [("install.sh", "# Agent light installer", "# Linux:"),
+                                               ("uninstall.sh", "# Agent light uninstaller", "#   --no-app")])
+def test_help_is_the_header(env, script, first, last):
+    r = run(env, script, "--help")
+    out = r.stdout.splitlines()
+    assert r.returncode == 0 and out[0].startswith(first) and out[-1].startswith(last)
+    assert all(ln.startswith("#") for ln in out)
+
+
+def test_default_config_sends_nothing(env, tmp_path):
+    r = install_no_app(env)
+    d = sdir(env)
+    text = (d / "config").read_text()
+    assert f"config: {d}/config written (no push command set)" in r.stdout
+    active = [ln for ln in text.splitlines() if not ln.startswith("#")]
+    assert active == ["AGENT_LIGHT_PUSH_CMD=", "AGENT_LIGHT_CLEAR_CMD="]
+    for commented in ("# AGENT_LIGHT_PUSH_AFTER_WAITING=300", "# AGENT_LIGHT_PUSH_AFTER_DONE=600",
+                      "# AGENT_LIGHT_KEY=cc-mymac"):
+        assert commented in text.splitlines()
+    assert (d / "config").stat().st_mode & 0o777 == 0o600
+    assert (d / "hook.sh").read_bytes() == HOOK.read_bytes() and os.access(d / "hook.sh", os.X_OK)
+    assert not (d / "AgentLight").exists()
+    # through the hook, with short delays: nothing runs, nothing is claimed
+    calls = tmp_path / "calls.txt"
+    for name in ("ssh", "osascript", "curl"):
+        stand_in(env, name, f"echo {name} \"$@\" >> '{calls}'")
+    e = {k: v for k, v in env.items() if k not in ("AGENT_LIGHT_PUSH_CMD", "AGENT_LIGHT_CLEAR_CMD")}
+    hook({**e, "AGENT_LIGHT_PUSH_AFTER": "1"}, "waiting", {"session_id": "w", "cwd": "/x/proj"})
+    hook({**e, "AGENT_LIGHT_PUSH_AFTER": "1"}, "done", {"session_id": "d", "cwd": "/x/proj"})
+    time.sleep(1.8)
+    assert not calls.exists() and not list(d.glob("*.pushed"))
+    assert state(env, "w")["state"] == "waiting"
+
+
+def uncomment(d, prefix):
+    """The default config with the example lines that start with `prefix` uncommented in place."""
+    text = (d / "config").read_text()
+    changed = re.sub(rf"^# ({re.escape(prefix)})", r"\1", text, flags=re.M)
+    assert changed != text
+    (d / "config").write_text(changed)
+
+
+def test_remote_example_through_the_hook(env, tmp_path):
+    """The ssh example as the hook runs it, with ssh replaced by a stand-in that runs the remote line in a second
+    shell, as sshd does: each placeholder lands as one argument, and a hostile folder name runs nothing."""
+    install_no_app(env)
+    d = sdir(env)
+    uncomment(d, "AGENT_LIGHT_PUSH_CMD=ssh ")
+    uncomment(d, "AGENT_LIGHT_CLEAR_CMD=ssh ")
+    args = tmp_path / "args.txt"
+    # the stand-in drops ssh's options and host, then hands the rest to sh -c with `notify` defined
+    stand_in(env, "ssh", "shift 5\n"
+             f"exec /bin/sh -c 'notify() {{ printf \"%s\\n\" \"$@\" -- >> \"{args}\"; }}; '\"$1\"")
+    e = {k: v for k, v in env.items() if k not in ("AGENT_LIGHT_PUSH_CMD", "AGENT_LIGHT_CLEAR_CMD")}
+    e["AGENT_LIGHT_PUSH_AFTER_WAITING"] = "1"
+    hook(e, "waiting", {"session_id": "abcd1234-ffff", "cwd": "/Users/x/a'; touch pwned; '"}, cwd=str(tmp_path))
+    assert wait_for(lambda: args.exists())
+    assert args.read_text().splitlines() == ["send", "--key", "cc-test-abcd1234", "--priority", "1", "--title",
+                                             "Needs input", "--text", "a-touch-pwned-", "--"]
+    assert not (tmp_path / "pwned").exists()
+    log = d / "hook.log"  # written after the send: may not exist yet at the first look
+    assert wait_for(lambda: log.exists() and "push waiting key=cc-test-abcd1234 rc=0" in log.read_text())
+    hook(e, "working", {"session_id": "abcd1234-ffff"})
+    assert wait_for(lambda: args.read_text().splitlines()[10:] == ["clear", "--key", "cc-test-abcd1234", "--"])
+
+
+def test_local_example_through_the_hook(env, tmp_path):
+    install_no_app(env)
+    d = sdir(env)
+    uncomment(d, "AGENT_LIGHT_PUSH_CMD=osascript ")
+    args = tmp_path / "args.txt"
+    stand_in(env, "osascript", f"printf '%s\\n' \"$@\" > '{args}'")
+    e = {k: v for k, v in env.items() if k not in ("AGENT_LIGHT_PUSH_CMD", "AGENT_LIGHT_CLEAR_CMD")}
+    hook({**e, "AGENT_LIGHT_PUSH_AFTER_DONE": "1"}, "done", {"session_id": "s", "cwd": '/x/"; do shell script "id'},
+         cwd=str(tmp_path))
+    assert wait_for(lambda: args.exists())
+    assert args.read_text().splitlines() == [
+        "-e", 'display notification "do-shell-script-id" with title "Claude Code" subtitle "Finished"']
+
+
+def test_existing_config_is_kept(env, tmp_path):
+    d = sdir(env)
+    d.mkdir()
+    (d / "config").write_text("AGENT_LIGHT_PUSH_CMD=echo mine\n")
+    (d / "hook.sh").write_text("# an older copy\n")
+    r = install_no_app(env)
+    assert (d / "config").read_text() == "AGENT_LIGHT_PUSH_CMD=echo mine\n"
+    assert (d / "hook.sh").read_bytes() == HOOK.read_bytes()
+    assert [ln for ln in r.stdout.splitlines() if ln.startswith("config:")] == [f"config: {d}/config kept"]
+
+
+def test_installed_hook_finds_its_state_dir(env, tmp_path):
+    """Claude Code runs the copy without AGENT_LIGHT_DIR: a state dir chosen at install time is still the one used,
+    and a hook.sh outside a marked dir uses the default."""
+    install_no_app(env)
+    d = sdir(env)
+    e = {k: v for k, v in env.items() if k != "AGENT_LIGHT_DIR"}
+    r = subprocess.run([str(d / "hook.sh"), "done"], input='{"session_id": "s"}', capture_output=True, text=True,
+                       env=e, timeout=10)
+    assert r.returncode == 0 and (d / "s.json").exists()
+    hook(e, "done", {"session_id": "t"})
+    assert (tmp_path / "home/.local/state/agent-light/t.json").exists() and not (d / "t.json").exists()
+
+
+def test_install_marks_the_state_dir_and_takes_over_an_unmarked_one_of_its_own(env, tmp_path):
+    d = sdir(env)
+    d.mkdir(mode=0o755)
+    for name in ("config", "hook.sh", "s1.json", "s1.pushed", "hook.log"):
+        (d / name).write_text("")
+    install_no_app(env)
+    assert (d / MARKER).is_file() and not (d / MARKER).is_symlink()
+    assert d.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("foreign", ["thesis.tex", "sub/"])
+def test_install_refuses_a_dir_that_is_not_its_own(env, tmp_path, foreign):
+    d = sdir(env)
+    d.mkdir(mode=0o755)
+    (d / "config").write_text("")
+    (d / foreign).mkdir() if foreign.endswith("/") else (d / foreign).write_text("x")
+    claude = tmp_path / "home/.claude-t"
+    r = run(env, "install.sh", "--no-app", "--claude-dir", str(claude))
+    assert r.returncode == 1 and foreign.rstrip("/") in r.stderr
+    assert sorted(p.name for p in d.iterdir()) == sorted(["config", foreign.rstrip("/")])
+    assert d.stat().st_mode & 0o777 == 0o755 and not claude.exists()
+
+
+def test_install_refuses_home_as_the_state_dir(env, tmp_path):
+    r = run({**env, "AGENT_LIGHT_DIR": env["HOME"]}, "install.sh", "--no-app")
+    assert r.returncode == 1 and "refusing" in r.stderr and not list(Path(env["HOME"]).iterdir())
+
+
+def test_uninstall_uses_the_recorded_dirs(env, tmp_path):
+    a, b = tmp_path / "home/.claude-a", tmp_path / "cfg b"
+    install_no_app(env, "--claude-dir", str(a), "--claude-dir", str(b))
+    d = sdir(env)
+    assert (d / "claude-dirs").read_text().splitlines() == [str(a), str(b)]
+    install(env, "--claude-dir", str(a))  # a further run: recorded once
+    assert (d / "claude-dirs").read_text().splitlines() == [str(a), str(b)]
+    default = tmp_path / "home/.claude"
+    default.mkdir()
+    (default / "settings.json").write_text('{"hooks": {"Stop": []}}')  # not in the list: left alone
+    r = uninstall(env, "--no-app")
+    for x in (a, b):
+        assert json.loads((x / "settings.json").read_text()) == {}
+    assert (default / "settings.json").read_text() == '{"hooks": {"Stop": []}}'
+    assert not (d / "claude-dirs").exists() and (d / "hook.sh").exists() and "state dir kept" in r.stdout
+
+
+def test_uninstall_goes_on_after_an_error_and_keeps_the_hook(env, tmp_path):
+    a, b = tmp_path / "home/.claude-a", tmp_path / "home/.claude-b"
+    install_no_app(env, "--claude-dir", str(a), "--claude-dir", str(b))
+    (a / "settings.json").write_text("{not json")
+    r = run(env, "uninstall.sh", "--no-app", "--purge")
+    assert r.returncode == 1
+    assert json.loads((b / "settings.json").read_text()) == {}  # the next dir was still done
+    assert "not changed" in r.stderr and f"  {a}" in r.stderr.splitlines()
+    d = sdir(env)
+    assert (d / "hook.sh").exists() and (d / "claude-dirs").read_text().splitlines() == [str(a)]
+    (a / "settings.json").write_text("{}")  # fixed by hand: the next run finishes the job
+    r = uninstall(env, "--no-app", "--purge")
+    assert not d.exists() and "state dir removed" in r.stdout
+
+
+def test_purge_deletes_only_its_own_files(env, tmp_path):
+    install_no_app(env)
+    d = sdir(env)
+    hook(env, "done", {"session_id": "s"})
+    hook(env, "done", "no json")  # a hook.log
+    (d / "notes.txt").write_text("not the tool's")
+    (d / "sub").mkdir()
+    (d / "sub/x.json").write_text("{}")
+    (d / "dir.json").mkdir()
+    r = uninstall(env, "--no-app", "--purge")
+    assert sorted(p.name for p in d.iterdir()) == [MARKER, "dir.json", "notes.txt", "sub"]
+    assert (d / "sub/x.json").exists() and "notes.txt" in r.stdout
+    shutil.rmtree(d / "sub")
+    (d / "dir.json").rmdir()
+    (d / "notes.txt").unlink()
+    r = uninstall(env, "--no-app", "--purge")
+    assert not d.exists() and "state dir removed" in r.stdout
+
+
+def test_purge_refuses_a_dir_without_the_marker(env, tmp_path):
+    d = tmp_path / "elsewhere"
+    d.mkdir()
+    (d / "config").write_text("x")
+    (d / "a.json").write_text("{}")
+    r = run({**env, "AGENT_LIGHT_DIR": str(d)}, "uninstall.sh", "--no-app", "--purge")
+    assert r.returncode == 1 and "refusing to purge" in r.stderr
+    assert sorted(p.name for p in d.iterdir()) == ["a.json", "config"]
+
+
+# the menu bar app: build once (up to a minute), then --selftest on state dirs of invented sessions; what it draws
+# where needs a screen, so the selftest prints the rows and the switches instead
+
+@pytest.fixture(scope="module")
+def app(tmp_path_factory):
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        pytest.skip("the menu bar app is macOS only and needs swiftc")
+    out = tmp_path_factory.mktemp("agent-light-app") / "AgentLight"
+    subprocess.run(["swiftc", "-O", "-o", str(out), str(ROOT / "AgentLight.swift")], check=True, timeout=600,
+                   capture_output=True)
+    return out
+
+
+def _dir(tmp_path, name, sessions):
+    """sessions: (state, age) or (state, age, label, id)"""
+    d = tmp_path / name
+    d.mkdir()
+    now = int(time.time())
+    for i, s in enumerate(sessions):
+        st, age, label, sid = (*s, f"r{i}", f"s{i}") if len(s) == 2 else s
+        (d / f"{sid}.json").write_text(json.dumps({"state": st, "since": now - age, "label": label}))
+    (d / "config").write_text("AGENT_LIGHT_PUSH_AFTER=1\n")
+    (d / ".s9.tmp.1").write_text('{"state":"waiting"')
+    return d
+
+
+APP_ENV = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_LIGHT_") and k != "CLAUDE_CONFIG_DIR"}
+
+
+def selftest(app, d, **env):
+    """The selftest's five parts: the aggregate word, the menu bar item, the row under the menu bar, the switches,
+    the menu's session lines. No AGENT_LIGHT_ variable from the calling shell; a key given as None is left out."""
+    e = {**APP_ENV, "AGENT_LIGHT_DONE_FADE": "600", **env}  # the cases are written for 600 s
+    r = subprocess.run([str(app), "--selftest", str(d)], capture_output=True, text=True, timeout=10,
+                       env={k: v for k, v in e.items() if v is not None})
+    assert r.returncode == 0
+    out = r.stdout.splitlines()
+    return out[0], out[1], out[2], out[3], out[4:]
+
+
+@pytest.mark.parametrize("name,sessions,blocks,dot", [
+    ("idle", [("done", 700), ("waiting", 90000)], "", "idle"),  # done faded, waiting older than 24 h
+    ("working", [("working", 5), ("done", 900)], "working", "working"),
+    ("done", [("working", 5), ("done", 30)], "done working", "working"),  # the dot: green only when none works
+    ("waiting", [("done", 30), ("working", 5), ("waiting", 400)], "waiting done working", "waiting"),
+])
+def test_app_selftest(app, tmp_path, name, sessions, blocks, dot):
+    d = _dir(tmp_path, name, sessions)
+    # by default one dot in the menu bar, the blocks under it (none drawn when no session is lit)
+    assert selftest(app, d)[:3] == (name, f"dot {dot}", blocks or "none")
+    # the edge off: the menu bar strip instead (dim grey dots when no session is lit), nothing under it
+    assert selftest(app, d, AGENT_LIGHT_EDGE="off")[:3] == (name, blocks or "hollow", "off")
+
+
+@pytest.mark.parametrize("sessions,edge", [
+    ([("working", 5)], "working"),
+    ([("done", 30), ("working", 5), ("waiting", 400)], "waiting done working"),
+    ([("working", 5), ("done", 30), ("waiting", 400), ("working", 50), ("waiting", 100), ("done", 200),
+      ("working", 500), ("waiting", 60)], "waiting waiting waiting done done working +2"),  # 6 side by side
+])
+def test_app_selftest_edge_row(app, tmp_path, sessions, edge):
+    word, bar, row, _, menu = selftest(app, _dir(tmp_path, "edge", sessions))
+    assert (bar, row, len(menu)) == (f"dot {word}", edge, len(sessions))
+
+
+@pytest.mark.parametrize("env,switches", [
+    ({}, "edge=top bar=dot capture=0"),
+    ({"AGENT_LIGHT_EDGE": "off"}, "edge=off bar=strip capture=0"),  # the menu bar strip instead
+    ({"AGENT_LIGHT_EDGE": "off", "AGENT_LIGHT_BAR": "dot"}, "edge=off bar=dot capture=0"),
+    ({"AGENT_LIGHT_BAR": "strip", "AGENT_LIGHT_CAPTURE": "1"}, "edge=top bar=strip capture=1"),
+    ({"AGENT_LIGHT_EDGE": "bottom", "AGENT_LIGHT_BAR": "x", "AGENT_LIGHT_CAPTURE": "yes"},
+     "edge=top bar=dot capture=0"),  # an unknown value is the default
+])
+def test_app_switches(app, tmp_path, env, switches):
+    assert selftest(app, _dir(tmp_path, "sw", [("working", 5)]), **env)[3] == switches
+
+
+def test_app_switches_from_the_config(app, tmp_path):
+    """The config in the state dir sets them where the environment does not (the LaunchAgent passes none)."""
+    d = _dir(tmp_path, "cfg", [("done", 50 * 60)])
+    (d / "config").write_text("# AGENT_LIGHT_EDGE=top\nAGENT_LIGHT_PUSH_AFTER=1\nAGENT_LIGHT_EDGE=off\n"
+                              "AGENT_LIGHT_CAPTURE=1\nAGENT_LIGHT_DONE_FADE=600\nAGENT_LIGHT_EDGE=top\n")
+    word, bar, row, switches, _ = selftest(app, d, AGENT_LIGHT_DONE_FADE="3600")
+    assert (word, bar, row, switches) == ("done", "done", "off", "edge=off bar=strip capture=1")  # the first line wins
+    # the environment wins over the file; the file's fade where the environment has none
+    assert selftest(app, d, AGENT_LIGHT_EDGE="top", AGENT_LIGHT_DONE_FADE=None)[:4] == \
+        ("idle", "dot idle", "none", "edge=top bar=dot capture=1")
+
+
+def test_the_menu_bar_dot_is_green_only_when_no_session_works(app, tmp_path):
+    """The row puts done before working; the dot does not follow the row's first block."""
+    d = _dir(tmp_path, "dot", [("done", 30, "finished", "a1"), ("working", 5, "busy", "a2")])
+    assert selftest(app, d)[1:3] == ("dot working", "done working")
+    d = _dir(tmp_path, "dot2", [("done", 30, "finished", "a1"), ("done", 60, "also", "a2")])
+    assert selftest(app, d)[1] == "dot done"
+    d = _dir(tmp_path, "dot3", [("done", 30, "finished", "a1"), ("working", 5, "busy", "a2"), ("waiting", 9, "q", "a3")])
+    assert selftest(app, d)[1] == "dot waiting"
+
+
+def test_app_selftest_order_oldest_first_within_a_state(app, tmp_path):
+    d = _dir(tmp_path, "order", [("working", 5, "w-new", "a1"), ("done", 30, "d-new", "a2"),
+                                 ("waiting", 400, "q", "a3"), ("done", 100, "d-old", "a4"),
+                                 ("working", 50, "w-old", "a5"), ("done", 900, "d-faded", "a6")])
+    word, bar, row, _, menu = selftest(app, d)
+    assert (word, bar, row) == ("waiting", "dot waiting", "waiting done done working working")
+    assert [m.split(":")[0] for m in menu] == ["q", "d-old", "d-new", "w-old", "w-new", "d-faded"]
+    assert menu[0] == "q: needs input, 6 min" and menu[1] == "d-old: finished, 1 min"
+    assert menu[3] == "w-old: working, now"
+    assert menu[5] == "d-faded: finished, 15 min"  # not drawn, still listed
+
+
+def test_app_selftest_caps(app, tmp_path):
+    d = _dir(tmp_path, "cap", [("working", 5)] + [("waiting", 10 + i) for i in range(10)])
+    _, bar, row, _, menu = selftest(app, d)
+    assert (bar, row, len(menu)) == ("dot waiting", " ".join(["waiting"] * 6) + " +5", 11)
+    assert selftest(app, d, AGENT_LIGHT_EDGE="off")[1] == " ".join(["waiting"] * 8) + " +3"  # the menu bar strip's
+
+
+def test_app_selftest_same_folder_gets_a_suffix(app, tmp_path):
+    d = _dir(tmp_path, "dup", [("waiting", 60, "my-project", "4f1a2b3c-x"),
+                               ("working", 5, "my-project", "9e8d-y"), ("done", 30, "notes", "77aa")])
+    assert selftest(app, d)[4] == ["my-project (4f1a): needs input, 1 min", "notes: finished, now",
+                                   "my-project (9e8d): working, now"]
+
+
+def test_app_default_fade_is_an_hour(app, tmp_path):
+    """Green stays well past the Finished push (600 s): a turn finished 50 min ago is still drawn, 70 min ago not."""
+    d = _dir(tmp_path, "fade", [("done", 50 * 60), ("done", 70 * 60)])
+    assert selftest(app, d, AGENT_LIGHT_DONE_FADE=None)[:3] == ("done", "dot done", "done")
+
+
+def test_app_selftest_empty_and_fade_override(app, tmp_path):
+    assert selftest(app, tmp_path / "missing") == ("idle", "dot idle", "none", "edge=top bar=dot capture=0", [])
+    d = _dir(tmp_path, "fade", [("done", 700)])
+    assert selftest(app, d)[:3] == ("idle", "dot idle", "none")
+    r = subprocess.run([str(app), "--selftest"], capture_output=True, text=True, timeout=10,
+                       env={**APP_ENV, "AGENT_LIGHT_DIR": str(d), "AGENT_LIGHT_DONE_FADE": "1000"})
+    assert r.stdout.splitlines()[:3] == ["done", "dot done", "done"]
