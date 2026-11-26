@@ -5,6 +5,8 @@
 # after AGENT_LIGHT_PUSH_AFTER_WAITING (300) seconds of unchanged waiting or AGENT_LIGHT_PUSH_AFTER_DONE (600) of
 # unchanged done it runs it once for that session; the clear command takes the push back at the session's next state
 # change (the user is back: working; done turning into waiting; the session ends).
+# herdr.py feeds the agents of saved herdr machines through here too, as the same events, with `agent_light_machine`
+# in the input (written into the session's file as `machine`), so their files, pushes and clears are these.
 # Never prints to stdout, always exits 0 (Claude Code waits for hooks and may show their output).
 # Bash 3.2 (stock macOS), coreutils, plutil (macOS) or python3 (elsewhere) for the hook JSON.
 
@@ -154,30 +156,36 @@ if [ ! -t 0 ]; then
 fi
 
 # session_id and the cwd's basename, read from the copy on stdin (never on a command line, where any local user's
-# ps could see it); plutil on macOS (python3 there may be the install stub)
+# ps could see it); plutil on macOS (python3 there may be the install stub). agent_light_machine is set only by
+# herdr.py: the herdr machine a remote session runs on, taken only with one of its session ids (<8 hex>-herdr).
 parser="${AGENT_LIGHT_JSON:-}"
 if [ -z "$parser" ]; then
   if command -v plutil >/dev/null; then parser=plutil; else parser=python3; fi
 fi
-sid="" cwd=""
+sid="" cwd="" machine=""
 if [ -n "$input" ] && [ -s "$input" ]; then
   if [ "$parser" = plutil ]; then
     sid=$(plutil -extract session_id raw -o - - <"$input" 2>/dev/null)
     cwd=$(plutil -extract cwd raw -o - - <"$input" 2>/dev/null)
+    # only herdr.py's session ids end in -herdr: Claude Code's own calls pay for no third plutil
+    case "$sid" in *-herdr) machine=$(plutil -extract agent_light_machine raw -o - - <"$input" 2>/dev/null) ;; esac
   else
-    both=$(python3 -c '
+    all=$(python3 -c '
 import json, sys
 try:
     d = json.loads(sys.stdin.buffer.read())
 except ValueError:
     d = {}
 d = d if isinstance(d, dict) else {}
-out = [str(d.get(k) or "").replace("\n", " ") for k in ("session_id", "cwd")]
+out = [str(d.get(k) or "").replace("\n", " ") for k in ("session_id", "cwd", "agent_light_machine")]
 sys.stdout.buffer.write("\n".join(out).encode("utf-8", "replace") + b"\n")' <"$input" 2>/dev/null)
-    sid="${both%%$'\n'*}"; cwd="${both#*$'\n'}"
-    [ "$cwd" = "$both" ] && cwd=""
+    # one value per line; a missing line leaves its value empty
+    sid="${all%%$'\n'*}"; all="${all#"$sid"}"; all="${all#$'\n'}"
+    cwd="${all%%$'\n'*}"; all="${all#"$cwd"}"; all="${all#$'\n'}"
+    machine="${all%%$'\n'*}"
   fi
 fi
+case "$sid" in *-herdr) ;; *) machine="" ;; esac
 [ -z "$input" ] || rm -f "$input"
 input=""
 
@@ -223,9 +231,16 @@ label="session"
 label=$(printf '%s' "${label:-/}" | LC_ALL=C tr -d '\000-\037')
 push_label=$(safe_label "$label")
 label="${label//\\/\\\\}"; label="${label//\"/\\\"}"
+# a remote session's machine, escaped the same way; local sessions have none
+more=""
+machine=$(printf '%s' "$machine" | LC_ALL=C tr -d '\000-\037')
+if [ -n "$machine" ]; then
+  machine="${machine//\\/\\\\}"; machine="${machine//\"/\\\"}"
+  more=",\"machine\":\"$machine\""
+fi
 
 tmp="$DIR/.$sid.tmp.$$"
-if ! printf '{"state":"%s","since":%s,"label":"%s"}\n' "$event" "$since" "$label" >"$tmp" 2>/dev/null; then
+if ! printf '{"state":"%s","since":%s,"label":"%s"%s}\n' "$event" "$since" "$label" "$more" >"$tmp" 2>/dev/null; then
   rm -f "$tmp"; log "$event: cannot write $DIR"; exit 0
 fi
 mv -f "$tmp" "$file" || { rm -f "$tmp"; log "$event: cannot rename into $DIR"; exit 0; }

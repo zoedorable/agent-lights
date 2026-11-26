@@ -12,6 +12,9 @@
 // AGENT_LIGHT_BAR=strip (the default with AGENT_LIGHT_EDGE=off) draws the menu bar strip instead of the dot: the 8
 // dots shared out among the sessions (one session: all 8; three: 3, 3, 2), at most 8, then "+N". No sounds, no
 // notifications.
+// AGENT_LIGHT_HERDR=remote: the app also runs herdr.py from the state dir every AGENT_LIGHT_HERDR_INTERVAL (5)
+// seconds, off the main thread, which writes the agents of saved herdr machines into the state dir through hook.sh;
+// at quit it runs `herdr.py stop`, which takes them out again. Their files carry a `machine`, shown before the name.
 // Build: swiftc -O -o AgentLight AgentLight.swift (Command Line Tools, no Xcode project).
 // `AgentLight --selftest [dir]` prints the aggregate state of a state dir as one word, the menu bar item (`dot
 // waiting`, or the strip's row: `waiting done working`, `+N` past the cap, `hollow` when empty), the row under the
@@ -55,6 +58,10 @@ let edgeScale: CGFloat = CGFloat(min(300, max(100, Int(setting("AGENT_LIGHT_SCAL
 // animation: the comet moves `cometSpeed` dots a second with a tail of `cometTail` dots and pauses `cometPause` dots
 // off the end; unlit dots of a working session stay at `dimLevel`
 let cometSpeed = 7.0, cometTail = 3.0, cometPause = 2.0, dimLevel = 0.22
+// the agents of saved herdr machines: AGENT_LIGHT_HERDR `remote` runs herdr.py every `herdrInterval` seconds (2 to
+// 3600, 5 unless set); `off` (the default) never does
+let herdrRemote = setting("AGENT_LIGHT_HERDR") == "remote"
+let herdrInterval = TimeInterval(min(3600, max(2, Int(setting("AGENT_LIGHT_HERDR_INTERVAL") ?? "") ?? 5)))
 
 enum Light: Int, Comparable {
     case idle = 0, working, done, waiting
@@ -68,6 +75,7 @@ struct Session {
     let label: String
     let state: String
     let since: TimeInterval
+    var machine: String? = nil  // the herdr machine of a remote session (herdr.py); nil for one on this Mac
     // what this session contributes to the light; a done fades to idle after doneFade
     func light(now: TimeInterval) -> Light {
         switch state {
@@ -87,8 +95,9 @@ func readSessions(_ dir: String, now: TimeInterval) -> [Session] {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let state = obj["state"] as? String, let since = (obj["since"] as? NSNumber)?.doubleValue,
               ["working", "waiting", "done"].contains(state), now - since < staleAfter else { return nil }
+        let machine = (obj["machine"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return Session(id: String(name.dropLast(5)), label: obj["label"] as? String ?? "session", state: state,
-                       since: since)
+                       since: since, machine: machine)
     }
 }
 
@@ -137,11 +146,13 @@ func ago(_ seconds: TimeInterval) -> String {
     return m < 60 ? "\(m) min" : (m % 60 == 0 ? "\(m / 60) h" : "\(m / 60) h \(m % 60) min")
 }
 
-// the menu's name for each session: the folder name, and where two share one, the session id's first 4 characters
+// the menu's name for each session: the folder name, after `box: ` for a session on the herdr machine `box`, and
+// where two share a name, the session id's first 4 characters
 func names(_ sessions: [Session]) -> [String] {
+    let base = sessions.map { s in s.machine.map { "\($0): \(s.label)" } ?? s.label }
     var count: [String: Int] = [:]
-    for s in sessions { count[s.label, default: 0] += 1 }
-    return sessions.map { count[$0.label, default: 0] > 1 ? "\($0.label) (\($0.id.prefix(4)))" : $0.label }
+    for b in base { count[b, default: 0] += 1 }
+    return zip(sessions, base).map { s, b in count[b, default: 0] > 1 ? "\(b) (\(s.id.prefix(4)))" : b }
 }
 
 // one menu line per session, in row order: "my-project: needs input, 6 min"
@@ -159,7 +170,8 @@ if selftestAt != nil {
     print(aggregate(sessions, now: now).word)
     print(barStrip ? rowWords(row(lights, cap: maxBlocks), empty: "hollow") : "dot \(dotLight(lights).word)")
     print(edgeOn ? rowWords(row(lights, cap: edgeMax), empty: "none") : "off")
-    print("edge=\(edgeOn ? "top" : "off") bar=\(barStrip ? "strip" : "dot") capture=\(capture ? 1 : 0)")
+    print("edge=\(edgeOn ? "top" : "off") bar=\(barStrip ? "strip" : "dot") capture=\(capture ? 1 : 0)"
+          + " herdr=\(herdrRemote ? "remote" : "off")")
     for line in menuLines(sessions, now: now) { print(line.text) }
     exit(0)
 }
@@ -290,6 +302,74 @@ final class EdgeView: NSView {
     }
 }
 
+// a line in app.log (the LaunchAgent's StandardErrorPath)
+func warn(_ text: String) {
+    FileHandle.standardError.write(Data("\(Date()) \(text)\n".utf8))
+}
+
+// herdr.py from the state dir, one run at a time (README.md, "Sessions on other machines"). It runs on a queue of its
+// own, never on the main thread, except the stop at quit. herdr.py kills its herdr calls after their own timeout; the
+// timeout here is a backstop. It prints nothing; what it writes to stderr lands in app.log.
+final class HerdrRunner: @unchecked Sendable {  // `current` and `busy` only under `lock`
+    let script = (stateDir as NSString).appendingPathComponent("herdr.py")
+    let queue = DispatchQueue(label: "io.github.agent-light.herdr")
+    private let lock = NSLock()
+    private var current: Process?
+    private var busy = false
+
+    // a poll on the queue, unless the previous one is still under way; `then` on the main thread once it is over
+    func poll(then: @escaping @Sendable () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !busy else { return }
+        busy = true
+        queue.async {
+            self.run("poll", timeout: 120)
+            self.lock.lock()
+            self.busy = false
+            self.lock.unlock()
+            DispatchQueue.main.async(execute: then)
+        }
+    }
+
+    // at quit: a poll under way is stopped, then `herdr.py stop` ends the remote sessions
+    func stop() {
+        lock.lock()
+        if let p = current, p.isRunning { p.terminate() }
+        lock.unlock()
+        run("stop", timeout: 15)
+    }
+
+    // `/usr/bin/env python3 -I herdr.py <verb>`, waited for at most `timeout` seconds
+    func run(_ verb: String, timeout: TimeInterval) {
+        guard FileManager.default.fileExists(atPath: script) else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["python3", "-I", script, verb]
+        p.environment = env.merging(["AGENT_LIGHT_DIR": stateDir]) { _, new in new }
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in finished.signal() }
+        do {
+            try p.run()
+        } catch {
+            warn("herdr.py \(verb): \(error.localizedDescription)")
+            return
+        }
+        lock.lock()
+        current = p
+        lock.unlock()
+        if finished.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            warn("herdr.py \(verb): stopped after \(Int(timeout)) s")
+        }
+        lock.lock()
+        if current === p { current = nil }
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -297,6 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panels: [NSPanel] = []  // the strip under the menu bar, one per screen
     var laidOut = (blocks: -1, more: -1)  // what the panels were last laid out for
     var phase = 0.0  // animation clock, seconds
+    let herdr = HerdrRunner()
+    var quitOnTerm: DispatchSourceSignal?  // AGENT_LIGHT_HERDR=remote: SIGTERM quits through applicationWillTerminate
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let menu = NSMenu()
@@ -322,6 +404,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.draw()
             }
         }
+        if herdrRemote {
+            pollHerdr()
+            Timer.scheduledTimer(withTimeInterval: herdrInterval, repeats: true) { _ in
+                MainActor.assumeIsolated { self.pollHerdr() }
+            }
+            // launchd's SIGTERM (logout, an upgrade, uninstall) quits like Quit does, so the remote sessions are ended
+            // in applicationWillTerminate rather than left behind with a push still timed
+            signal(SIGTERM, SIG_IGN)
+            let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+            term.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            term.resume()
+            quitOnTerm = term
+        } else if FileManager.default.fileExists(atPath: (stateDir as NSString).appendingPathComponent("herdr.state")) {
+            // switched off since a run that did not end its remote sessions: herdr.py ends them, calling no herdr
+            let runner = herdr
+            runner.queue.async { runner.run("stop", timeout: 30) }
+        }
+    }
+
+    func pollHerdr() {
+        herdr.poll { MainActor.assumeIsolated { self.refresh() } }
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        if herdrRemote { herdr.stop() }
     }
 
     func refresh() {

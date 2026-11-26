@@ -1,9 +1,11 @@
-"""Agent light (README.md): hook.sh, the installer's settings merge and state dir, the menu bar app's --selftest.
+"""Agent light (README.md): hook.sh, the herdr reader, the installer's settings merge and state dir, the menu bar
+app's --selftest.
 
 Everything runs in tmp dirs: HOME and AGENT_LIGHT_DIR point there, CLAUDE_CONFIG_DIR is unset, and a stand-in
 launchctl that only records comes first on PATH (a test fails if anything called it). No LaunchAgent, no real
-settings file. Run with plain `pytest` from the repo root.
+settings file, no real herdr (a stand-in answers from files). Run with plain `pytest` from the repo root.
 """
+import hashlib
 import json
 import os
 import plistlib
@@ -18,6 +20,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hook.sh"
+READER = ROOT / "herdr.py"
+# the python3 the app runs herdr.py with (/usr/bin/env python3 under launchd's PATH): on macOS the Command Line Tools'
+PY = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else "python3"
 SCRIPTS = ("hook.sh", "install.sh", "uninstall.sh")
 PARSERS = ["python3"] + (["plutil"] if shutil.which("plutil") else [])
 MARKER = ".agent-light"
@@ -94,6 +99,22 @@ def test_label_escaping_and_odd_session_id(env, parser):
     files = [p.name for p in sdir(env).glob("*.json")]
     assert files == ["___a_b_c.json"]  # every character outside [A-Za-z0-9_-] is _
     assert json.loads((sdir(env) / files[0]).read_text())["label"] == 'my "repo"\\x'
+
+
+@pytest.mark.parametrize("parser", PARSERS)
+def test_machine_of_a_remote_session(env, parser):
+    """herdr.py's input carries agent_light_machine: written as `machine`, escaped like the label. Only with one of
+    herdr.py's session ids; none for an empty one."""
+    r = "0a1b2c3d-herdr"
+    hook(env, "waiting", {"session_id": r, "cwd": "/home/u/dev/my-project", "agent_light_machine": 'box "2"\\\x01'},
+         AGENT_LIGHT_JSON=parser)
+    assert state(env, r) == {"state": "waiting", "since": state(env, r)["since"], "label": "my-project",
+                             "machine": 'box "2"\\'}
+    hook(env, "done", {"session_id": "1a1b2c3d-herdr", "cwd": "/x/y", "agent_light_machine": ""},
+         AGENT_LIGHT_JSON=parser)
+    hook(env, "done", {"session_id": "4f1a-local", "cwd": "/x/y", "agent_light_machine": "box"},
+         AGENT_LIGHT_JSON=parser)
+    assert set(state(env, "1a1b2c3d-herdr")) == set(state(env, "4f1a-local")) == {"state", "since", "label"}
 
 
 @pytest.mark.parametrize("stdin", ["", "not json", "[1,2]", '{"cwd": "/a"}', '{"session_id": "///"}'])
@@ -491,6 +512,335 @@ def test_log_is_capped(env):
     assert (d / "hook.log").stat().st_size < 65536 and "no session_id" in (d / "hook.log").read_text()
 
 
+# the herdr reader (herdr.py): a stand-in herdr first on PATH answers from files; the reader feeds hook.sh
+
+@pytest.fixture
+def remote(env, tmp_path):
+    """env with AGENT_LIGHT_HERDR=remote and a stand-in herdr. The stand-in logs each call to herdr-calls.txt and
+    answers `machine list --json` from machines.json and `--machine <id> agent list` from agents-<id>.json in its dir;
+    a file fail-<id> there makes that call exit 1, sleep-<id> makes it hang. One machine: `box`, id m1."""
+    d = tmp_path / "herdr"
+    d.mkdir()
+    calls = tmp_path / "herdr-calls.txt"
+    fake = stand_in(env, "herdr", f"""echo "$*" >> '{calls}'
+d='{d}'
+if [ "$1 $2 $3" = "machine list --json" ]; then cat "$d/machines.json"; exit $?; fi
+if [ "$1" = "--machine" ] && [ "$3 $4" = "agent list" ]; then
+  if [ -e "$d/fail-$2" ]; then echo '{{"error":{{"code":"connection_failed","message":"no route"}}}}' >&2; exit 1; fi
+  if [ -e "$d/sleep-$2" ]; then sleep 29.5; fi
+  cat "$d/agents-$2.json"; exit $?
+fi
+exit 2""")
+    e = {**env, "AGENT_LIGHT_HERDR": "remote", "AGENT_LIGHT_HERDR_BIN": str(fake), "FAKE_HERDR": str(d)}
+    set_machines(e, ("m1", "box"))
+    set_agents(e, "m1")
+    return e
+
+
+def set_machines(e, *machines):
+    """(id, label) or (id, label, enabled)"""
+    (Path(e["FAKE_HERDR"]) / "machines.json").write_text(json.dumps(
+        [{"id": m[0], "label": m[1], "target": m[1], "session": "default", "enabled": m[2] if len(m) > 2 else True,
+          "selected": False} for m in machines]))
+
+
+def set_agents(e, mid, *agents):
+    """agents: (pane, status) or (pane, status, cwd, state_change_seq, completion_seq), in herdr's answer shape"""
+    items = []
+    for a in agents:
+        pane, status, cwd, seq, done = (*a, "/home/u/dev/my-project", 1, None) if len(a) == 2 else a
+        item = {"agent": "claude", "agent_status": status, "cwd": cwd, "pane_id": pane, "tab_id": "w1:t1",
+                "workspace_id": "w1", "terminal_id": "term_1", "state_change_seq": seq, "revision": 2, "focused": False,
+                "terminal_title_stripped": "Claude Code"}
+        if done is not None:
+            item["completion_seq"] = done
+        items.append(item)
+    (Path(e["FAKE_HERDR"]) / f"agents-{mid}.json").write_text(
+        json.dumps({"id": "cli:agent:list", "result": {"agents": items, "type": "agent_list"}}))
+
+
+def herdr_calls(tmp_path):
+    p = tmp_path / "herdr-calls.txt"
+    return p.read_text().splitlines() if p.exists() else []
+
+
+def reader(e, *args):
+    """One run of herdr.py: it prints nothing and exits 0."""
+    r = subprocess.run([PY, "-I", str(READER), *args], capture_output=True, text=True, env=e, timeout=60)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    return r
+
+
+def rsid(mid, pane):
+    """herdr.py's session id for a pane of a machine"""
+    return hashlib.sha1(f"{mid}\n{pane}".encode()).hexdigest()[:8] + "-herdr"
+
+
+def rstate(e, pane, mid="m1"):
+    s = state(e, rsid(mid, pane))
+    return s and s["state"]
+
+
+def backdate(e, pane, seconds=100, mid="m1"):
+    """The session's since moved back, as if its state had begun earlier."""
+    p = sdir(e) / f"{rsid(mid, pane)}.json"
+    s = json.loads(p.read_text())
+    s["since"] -= seconds
+    p.write_text(json.dumps(s, separators=(",", ":")) + "\n")
+    return s["since"]
+
+
+def herdr_log(e):
+    p = sdir(e) / "herdr.log"
+    return p.read_text() if p.exists() else ""
+
+
+def test_herdr_states(remote):
+    set_agents(remote, "m1", ("w1:p1", "working"), ("w1:p2", "blocked", "/home/u/dev/api", 1, None),
+               ("w1:p3", "done", "/home/u/notes/", 3, 3), ("w1:p4", "idle"), ("w1:p5", "unknown"))
+    reader(remote)
+    assert [rstate(remote, f"w1:p{i}") for i in range(1, 6)] == ["working", "waiting", "done", None, None]
+    assert state(remote, rsid("m1", "w1:p2"))["label"] == "api" and state(remote, rsid("m1", "w1:p3"))["label"] == "notes"
+    assert {state(remote, rsid("m1", f"w1:p{i}"))["machine"] for i in (1, 2, 3)} == {"box"}
+    since3 = backdate(remote, "w1:p3")
+    # idle after working is done; idle that never worked is not shown; done seen (idle) stays done, its since kept
+    set_agents(remote, "m1", ("w1:p1", "idle"), ("w1:p2", "working"), ("w1:p3", "idle", "/home/u/notes", 4, 3),
+               ("w1:p4", "idle"), ("w1:p5", "idle"))
+    reader(remote)
+    assert [rstate(remote, f"w1:p{i}") for i in range(1, 6)] == ["done", "working", "done", None, None]
+    assert state(remote, rsid("m1", "w1:p3"))["since"] == since3
+    # unknown is not shown, also after it was
+    set_agents(remote, "m1", ("w1:p1", "unknown"), ("w1:p2", "blocked"), ("w1:p3", "idle", "/home/u/notes", 4, 3))
+    reader(remote)
+    assert [rstate(remote, f"w1:p{i}") for i in range(1, 4)] == [None, "waiting", "done"]
+
+
+def test_herdr_turns_between_two_polls(remote):
+    """What happened between two polls, told by herdr's counters: a turn that finished, a question asked again."""
+    set_agents(remote, "m1", ("w1:p1", "idle", "/a/one", 2, None), ("w1:p2", "done", "/a/two", 7, 7),
+               ("w1:p3", "blocked", "/a/three", 3, None))
+    reader(remote)
+    assert [rstate(remote, p) for p in ("w1:p1", "w1:p2", "w1:p3")] == [None, "done", "waiting"]
+    old2, old3 = backdate(remote, "w1:p2"), backdate(remote, "w1:p3")
+    set_agents(remote, "m1", ("w1:p1", "idle", "/a/one", 4, 4), ("w1:p2", "done", "/a/two", 9, 9),
+               ("w1:p3", "blocked", "/a/three", 5, None))
+    reader(remote)
+    assert rstate(remote, "w1:p1") == "done"  # it worked in between: idle is done now
+    for p, old in (("w1:p2", old2), ("w1:p3", old3)):  # a new stretch each
+        assert state(remote, rsid("m1", p))["since"] > old + 50
+    old3 = backdate(remote, "w1:p3")
+    reader(remote)  # nothing moved: nothing changes
+    assert state(remote, rsid("m1", "w1:p3"))["since"] == old3
+
+
+def test_herdr_pane_gone_is_ended(remote, tmp_path):
+    e, log = push_env(remote, tmp_path)
+    set_agents(e, "m1", ("w1:p1", "blocked"), ("w1:p2", "working"))
+    reader(e)
+    key = f"cc-test-{rsid('m1', 'w1:p1')[:8]}"
+    assert wait_for(lambda: lines(log) == [f"push {key}"])
+    set_agents(e, "m1", ("w1:p2", "working"))
+    reader(e)
+    assert rstate(e, "w1:p1") is None and rstate(e, "w1:p2") == "working"
+    assert wait_for(lambda: lines(log) == [f"push {key}", f"clear {key}"])
+    assert "w1:p1" not in json.loads((sdir(e) / "herdr.state").read_text())["machines"]["m1"]["panes"]
+
+
+def test_herdr_push_once_with_the_folder_name_then_clear(remote, tmp_path):
+    e, log = placeholder_env(remote, tmp_path, AGENT_LIGHT_PUSH_AFTER_WAITING="1")
+    set_agents(e, "m1", ("w1:p1", "blocked", "/home/u/dev/a'; touch pwned; '", 3, None))
+    reader(e, "poll")
+    key = f"cc-test-{rsid('m1', 'w1:p1')[:8]}"
+    assert lines(log) == []  # not before the delay
+    assert wait_for(lambda: lines(log) == [f"{key}|Needs input|a-touch-pwned-|1|"])
+    reader(e)  # still blocked: no second push
+    time.sleep(1.5)
+    assert len(lines(log)) == 1
+    set_agents(e, "m1", ("w1:p1", "working", "/home/u/dev/a'; touch pwned; '", 4, None))
+    reader(e)
+    assert wait_for(lambda: lines(log)[1:] == [f"clear {key}"])
+    assert not (tmp_path / "pwned").exists() and not Path("pwned").exists()
+
+
+def test_herdr_unreachable_machine_dropped_after_the_grace(remote, tmp_path):
+    e = {**remote, "AGENT_LIGHT_HERDR_GRACE": "2"}
+    set_agents(e, "m1", ("w1:p1", "working"))
+    reader(e)
+    before = (sdir(e) / f"{rsid('m1', 'w1:p1')}.json").read_bytes()
+    t = time.time()
+    (tmp_path / "herdr/fail-m1").touch()
+    reader(e)
+    reader(e)  # missed twice within the grace: kept as it was, logged once
+    assert (sdir(e) / f"{rsid('m1', 'w1:p1')}.json").read_bytes() == before
+    assert herdr_log(e).count("box: exit 1") == 1 and "connection_failed" in herdr_log(e)
+    time.sleep(max(0.0, t + 2.2 - time.time()))
+    reader(e)
+    assert rstate(e, "w1:p1") is None and "box: no answer for 2 s" in herdr_log(e)
+    (tmp_path / "herdr/fail-m1").unlink()
+    reader(e)
+    assert rstate(e, "w1:p1") == "working" and "box: answering again" in herdr_log(e)
+
+
+def test_herdr_timeout_kills_the_call(remote, tmp_path):
+    e = {**remote, "AGENT_LIGHT_HERDR_TIMEOUT": "1"}
+    set_agents(e, "m1", ("w1:p1", "working"))
+    reader(e)
+    (tmp_path / "herdr/sleep-m1").touch()
+    t = time.monotonic()
+    reader(e)
+    assert time.monotonic() - t < 4
+    assert rstate(e, "w1:p1") == "working" and "box: no answer within 1 s" in herdr_log(e)
+    assert "sleep 29.5" not in _processes()  # the stand-in's whole group went
+
+
+def test_herdr_missing(remote):
+    e = {**remote, "AGENT_LIGHT_HERDR_GRACE": "0"}
+    set_agents(e, "m1", ("w1:p1", "blocked"), ("w1:p2", "working"))
+    reader(e)
+    assert rstate(e, "w1:p2") == "working"
+    gone = {**e, "AGENT_LIGHT_HERDR_BIN": str(sdir(e) / "no-herdr-here")}
+    reader(gone)
+    reader(gone)
+    assert rstate(e, "w1:p2") is None  # no grace: dropped at once
+    assert herdr_log(e).count("herdr not found") == 1
+
+
+def test_herdr_found_on_path(remote, tmp_path):
+    e = {k: v for k, v in remote.items() if k != "AGENT_LIGHT_HERDR_BIN"}
+    set_agents(e, "m1", ("w1:p1", "working"))
+    reader(e)
+    assert herdr_calls(tmp_path) == ["machine list --json", "--machine m1 agent list"]
+    assert rstate(e, "w1:p1") == "working"
+
+
+@pytest.mark.parametrize("answer", ["not json", "", "[]", '{"result": {}}', '{"result": {"agents": [1]}}',
+                                    '{"result": {"agents": [{"pane_id": "w1:p1"}]}}',
+                                    '{"result": {"agents": [{"pane_id": "", "agent_status": "idle"}]}}',
+                                    '{"error": {"code": "x"}}', "machines: {", 'machines: [{"label": "box"}]'])
+def test_herdr_malformed_answer_changes_nothing(remote, answer):
+    set_agents(remote, "m1", ("w1:p1", "working"), ("w1:p2", "blocked"))
+    reader(remote)
+    files = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sdir(remote).glob("*.json")}
+    panes = json.loads((sdir(remote) / "herdr.state").read_text())["machines"]["m1"]["panes"]
+    target = "machines.json" if answer.startswith("machines: ") else "agents-m1.json"
+    (Path(remote["FAKE_HERDR"]) / target).write_text(answer.replace("machines: ", "", 1))
+    time.sleep(0.05)
+    reader(remote)
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sdir(remote).glob("*.json")} == files
+    assert json.loads((sdir(remote) / "herdr.state").read_text())["machines"]["m1"]["panes"] == panes
+    assert "not a list of machines" in herdr_log(remote) or "not an agent list" in herdr_log(remote)
+
+
+def test_herdr_off_reads_nothing(remote, tmp_path):
+    for off in ({"AGENT_LIGHT_HERDR": "off"}, {"AGENT_LIGHT_HERDR": ""}, {"AGENT_LIGHT_HERDR": "Remote"}):
+        reader({**remote, **off})
+        reader({**remote, **off}, "stop")
+    unset = {k: v for k, v in remote.items() if k != "AGENT_LIGHT_HERDR"}
+    reader(unset)
+    assert herdr_calls(tmp_path) == [] and not sdir(remote).exists()  # nothing called, nothing written
+    # the environment wins over the file
+    sdir(remote).mkdir()
+    (sdir(remote) / "config").write_text("AGENT_LIGHT_HERDR=remote\n")
+    reader({**remote, "AGENT_LIGHT_HERDR": "off"})
+    assert herdr_calls(tmp_path) == [] and sorted(p.name for p in sdir(remote).iterdir()) == ["config"]
+    # switched off after a run: what it showed is ended, still without a call
+    set_agents(remote, "m1", ("w1:p1", "working"))
+    reader(unset)  # remote, from the file
+    assert rstate(remote, "w1:p1") == "working" and len(herdr_calls(tmp_path)) == 2
+    reader({**remote, "AGENT_LIGHT_HERDR": "off"})
+    assert rstate(remote, "w1:p1") is None and not (sdir(remote) / "herdr.state").exists()
+    assert len(herdr_calls(tmp_path)) == 2
+
+
+def test_herdr_stop_ends_all_and_takes_the_pushes_back(remote, tmp_path):
+    e, log = push_env(remote, tmp_path)
+    set_agents(e, "m1", ("w1:p1", "blocked"), ("w1:p2", "done"), ("w1:p3", "working"))
+    reader(e)
+    assert wait_for(lambda: len(lines(log)) == 2)
+    calls = len(herdr_calls(tmp_path))
+    reader(e, "stop")
+    assert not list(sdir(e).glob("*.json")) and not (sdir(e) / "herdr.state").exists()
+    assert wait_for(lambda: sorted(lines(log)[2:]) == sorted(f"clear cc-test-{rsid('m1', p)[:8]}" for p in
+                                                             ("w1:p1", "w1:p2")))
+    assert len(herdr_calls(tmp_path)) == calls and "stopped: 3 remote session(s) ended" in herdr_log(e)
+    reader(e, "stop")
+    time.sleep(0.3)
+    assert len(lines(log)) == 4
+
+
+def test_herdr_which_machines(remote, tmp_path):
+    set_machines(remote, ("m1", "box"), ("m2", "Build machine"), ("m3", "old", False))
+    set_agents(remote, "m1", ("w1:p1", "working"))
+    set_agents(remote, "m2", ("w1:p1", "blocked", "/srv/my-project", 1, None))
+    reader(remote)
+    assert sorted(herdr_calls(tmp_path)[1:]) == ["--machine m1 agent list", "--machine m2 agent list"]  # not m3
+    assert rstate(remote, "w1:p1", "m2") == "waiting" and state(remote, rsid("m2", "w1:p1"))["machine"] == "Build machine"
+    assert rsid("m1", "w1:p1") != rsid("m2", "w1:p1")  # the same pane id on two machines: two sessions
+    # a list of labels or ids: a machine left out is ended at once, not after the grace
+    reader({**remote, "AGENT_LIGHT_HERDR_MACHINES": " Build machine "})
+    assert herdr_calls(tmp_path)[-1] == "--machine m2 agent list"
+    assert rstate(remote, "w1:p1") is None and rstate(remote, "w1:p1", "m2") == "waiting"
+    assert "box: no longer read" in herdr_log(remote)
+    reader({**remote, "AGENT_LIGHT_HERDR_MACHINES": "m1,Build machine,nope"})
+    assert rstate(remote, "w1:p1") == "working" and rstate(remote, "w1:p1", "m2") == "waiting"
+
+
+def test_herdr_lost_memory_drops_what_it_cannot_account_for(remote, tmp_path):
+    set_agents(remote, "m1", ("w1:p1", "working"), ("w1:p2", "blocked"))
+    reader(remote)
+    (sdir(remote) / "herdr.state").write_text("{not json")
+    (tmp_path / "herdr/fail-m1").touch()
+    reader(remote)
+    assert not list(sdir(remote).glob("*-herdr.json"))
+
+
+def test_herdr_never_asks(remote, tmp_path):
+    """herdr runs without stdin and without a terminal, ssh told never to ask: an auth prompt fails instead."""
+    seen = tmp_path / "seen.txt"
+    fake = stand_in(remote, "herdr-asks", "\n".join([
+        "{ [ -t 0 ] && echo stdin-tty || echo stdin-no-tty",
+        "  ( : </dev/tty ) 2>/dev/null && echo has-tty || echo no-tty",
+        f"  echo \"askpass=$SSH_ASKPASS_REQUIRE\"; }} >> '{seen}'",
+        f"exec '{remote['AGENT_LIGHT_HERDR_BIN']}' \"$@\""]))
+    reader({**remote, "AGENT_LIGHT_HERDR_BIN": str(fake)})
+    assert seen.read_text().splitlines() == ["stdin-no-tty", "no-tty", "askpass=never"] * 2
+
+
+def test_herdr_runs_apart(remote, tmp_path):
+    """A poll while another holds the lock does nothing; a stop waits for it."""
+    import fcntl
+    set_agents(remote, "m1", ("w1:p1", "working"))
+    reader(remote)
+    with open(sdir(remote) / "herdr.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        set_agents(remote, "m1", ("w1:p1", "blocked"))
+        reader(remote)
+        assert rstate(remote, "w1:p1") == "working"
+        stop = subprocess.Popen([PY, "-I", str(READER), "stop"], env=remote)
+        time.sleep(0.5)
+        assert stop.poll() is None and rstate(remote, "w1:p1") == "working"
+    assert stop.wait(timeout=10) == 0 and rstate(remote, "w1:p1") is None
+
+
+def test_herdr_log_is_capped(remote):
+    d = sdir(remote)
+    d.mkdir()
+    (d / "herdr.log").write_text("line\n" * 20000)
+    reader({**remote, "AGENT_LIGHT_HERDR_BIN": str(d / "nope")})
+    assert (d / "herdr.log").stat().st_size < 65536 and "herdr not found" in herdr_log(remote)
+
+
+def test_herdr_state_dir_stays_private(remote):
+    set_agents(remote, "m1", ("w1:p1", "working"))
+    r = subprocess.run([PY, "-I", str(READER)], env=remote, timeout=60, umask=0o022)
+    assert r.returncode == 0
+    d = sdir(remote)
+    assert d.stat().st_mode & 0o777 == 0o700
+    for name in ("herdr.state", "herdr.lock", f"{rsid('m1', 'w1:p1')}.json"):
+        assert (d / name).stat().st_mode & 0o777 == 0o600, name
+    assert not [p.name for p in d.iterdir() if ".tmp." in p.name]  # herdr's output files are gone
+
+
 # installer and uninstaller: the settings merge (--settings-only), the hook copy, config and state dir (--no-app);
 # never a build or a LaunchAgent
 
@@ -660,7 +1010,7 @@ def test_scripts_parse():
 
 def test_scripts_executable():
     # git keeps the working tree's bit; committed as 100644 they would not run
-    for s in SCRIPTS:
+    for s in (*SCRIPTS, "herdr.py"):
         assert (ROOT / s).stat().st_mode & 0o111 == 0o111, s
 
 
@@ -685,6 +1035,9 @@ def test_default_config_sends_nothing(env, tmp_path):
         assert commented in text.splitlines()
     assert (d / "config").stat().st_mode & 0o777 == 0o600
     assert (d / "hook.sh").read_bytes() == HOOK.read_bytes() and os.access(d / "hook.sh", os.X_OK)
+    assert (d / "herdr.py").read_bytes() == READER.read_bytes()
+    for commented in ("# AGENT_LIGHT_HERDR=remote", "# AGENT_LIGHT_HERDR_INTERVAL=5", "# AGENT_LIGHT_HERDR_MACHINES=box"):
+        assert commented in text.splitlines()  # off unless switched on
     assert not (d / "AgentLight").exists()
     # through the hook, with short delays: nothing runs, nothing is claimed
     calls = tmp_path / "calls.txt"
@@ -847,6 +1200,23 @@ def test_purge_deletes_only_its_own_files(env, tmp_path):
     assert not d.exists() and "state dir removed" in r.stdout
 
 
+def test_installed_reader_and_uninstall(remote, tmp_path):
+    """The installed copy finds its state dir without AGENT_LIGHT_DIR (as the hook does); uninstall ends the remote
+    sessions without asking herdr, --purge takes the reader's files too."""
+    install_no_app(remote)
+    d = sdir(remote)
+    set_agents(remote, "m1", ("w1:p1", "working"))
+    e = {k: v for k, v in remote.items() if k != "AGENT_LIGHT_DIR"}
+    r = subprocess.run([PY, "-I", str(d / "herdr.py")], capture_output=True, text=True, env=e, timeout=60)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "") and rstate(remote, "w1:p1") == "working"
+    calls = len(herdr_calls(tmp_path))
+    uninstall(remote, "--no-app")
+    assert rstate(remote, "w1:p1") is None and not (d / "herdr.state").exists() and (d / "herdr.py").exists()
+    assert len(herdr_calls(tmp_path)) == calls
+    r = uninstall(remote, "--no-app", "--purge")
+    assert not d.exists() and "state dir removed" in r.stdout
+
+
 def test_purge_refuses_a_dir_without_the_marker(env, tmp_path):
     d = tmp_path / "elsewhere"
     d.mkdir()
@@ -923,12 +1293,13 @@ def test_app_selftest_edge_row(app, tmp_path, sessions, edge):
 
 
 @pytest.mark.parametrize("env,switches", [
-    ({}, "edge=top bar=dot capture=0"),
-    ({"AGENT_LIGHT_EDGE": "off"}, "edge=off bar=strip capture=0"),  # the menu bar strip instead
-    ({"AGENT_LIGHT_EDGE": "off", "AGENT_LIGHT_BAR": "dot"}, "edge=off bar=dot capture=0"),
-    ({"AGENT_LIGHT_BAR": "strip", "AGENT_LIGHT_CAPTURE": "1"}, "edge=top bar=strip capture=1"),
-    ({"AGENT_LIGHT_EDGE": "bottom", "AGENT_LIGHT_BAR": "x", "AGENT_LIGHT_CAPTURE": "yes"},
-     "edge=top bar=dot capture=0"),  # an unknown value is the default
+    ({}, "edge=top bar=dot capture=0 herdr=off"),
+    ({"AGENT_LIGHT_EDGE": "off"}, "edge=off bar=strip capture=0 herdr=off"),  # the menu bar strip instead
+    ({"AGENT_LIGHT_EDGE": "off", "AGENT_LIGHT_BAR": "dot"}, "edge=off bar=dot capture=0 herdr=off"),
+    ({"AGENT_LIGHT_BAR": "strip", "AGENT_LIGHT_CAPTURE": "1"}, "edge=top bar=strip capture=1 herdr=off"),
+    ({"AGENT_LIGHT_HERDR": "remote"}, "edge=top bar=dot capture=0 herdr=remote"),
+    ({"AGENT_LIGHT_EDGE": "bottom", "AGENT_LIGHT_BAR": "x", "AGENT_LIGHT_CAPTURE": "yes", "AGENT_LIGHT_HERDR": "on"},
+     "edge=top bar=dot capture=0 herdr=off"),  # an unknown value is the default
 ])
 def test_app_switches(app, tmp_path, env, switches):
     assert selftest(app, _dir(tmp_path, "sw", [("working", 5)]), **env)[3] == switches
@@ -940,10 +1311,10 @@ def test_app_switches_from_the_config(app, tmp_path):
     (d / "config").write_text("# AGENT_LIGHT_EDGE=top\nAGENT_LIGHT_PUSH_AFTER=1\nAGENT_LIGHT_EDGE=off\n"
                               "AGENT_LIGHT_CAPTURE=1\nAGENT_LIGHT_DONE_FADE=600\nAGENT_LIGHT_EDGE=top\n")
     word, bar, row, switches, _ = selftest(app, d, AGENT_LIGHT_DONE_FADE="3600")
-    assert (word, bar, row, switches) == ("done", "done", "off", "edge=off bar=strip capture=1")  # the first line wins
+    assert (word, bar, row, switches) == ("done", "done", "off", "edge=off bar=strip capture=1 herdr=off")  # the first line wins
     # the environment wins over the file; the file's fade where the environment has none
     assert selftest(app, d, AGENT_LIGHT_EDGE="top", AGENT_LIGHT_DONE_FADE=None)[:4] == \
-        ("idle", "dot idle", "none", "edge=top bar=dot capture=1")
+        ("idle", "dot idle", "none", "edge=top bar=dot capture=1 herdr=off")
 
 
 def test_the_menu_bar_dot_is_green_only_when_no_session_works(app, tmp_path):
@@ -982,6 +1353,23 @@ def test_app_selftest_same_folder_gets_a_suffix(app, tmp_path):
                                    "my-project (9e8d): working, now"]
 
 
+def test_app_remote_sessions_carry_their_machine(app, tmp_path):
+    """A session herdr.py wrote reads `machine: folder`; the id's first 4 characters only where two names match."""
+    d = _dir(tmp_path, "remote", [("waiting", 60, "my-project", "4f1a2b3c-x")])
+    now = int(time.time())
+    for sid, st, age, label, machine in [("aaaa1111-herdr", "working", 5, "my-project", "box"),
+                                         ("bbbb2222-herdr", "done", 30, "notes", "box"),
+                                         ("cccc3333-herdr", "done", 40, "notes", "box"),
+                                         ("dddd4444-herdr", "waiting", 90, "my-project", "Build machine"),
+                                         ("eeee5555-x", "working", 9, "local", "")]:
+        (d / f"{sid}.json").write_text(json.dumps({"state": st, "since": now - age, "label": label, "machine": machine}))
+    word, bar, row, _, menu = selftest(app, d)
+    assert (word, bar, row) == ("waiting", "dot waiting", "waiting waiting done done working working")
+    assert menu == ["Build machine: my-project: needs input, 1 min", "my-project: needs input, 1 min",
+                    "box: notes (cccc): finished, now", "box: notes (bbbb): finished, now", "local: working, now",
+                    "box: my-project: working, now"]
+
+
 def test_app_default_fade_is_an_hour(app, tmp_path):
     """Green stays well past the Finished push (600 s): a turn finished 50 min ago is still drawn, 70 min ago not."""
     d = _dir(tmp_path, "fade", [("done", 50 * 60), ("done", 70 * 60)])
@@ -989,7 +1377,7 @@ def test_app_default_fade_is_an_hour(app, tmp_path):
 
 
 def test_app_selftest_empty_and_fade_override(app, tmp_path):
-    assert selftest(app, tmp_path / "missing") == ("idle", "dot idle", "none", "edge=top bar=dot capture=0", [])
+    assert selftest(app, tmp_path / "missing") == ("idle", "dot idle", "none", "edge=top bar=dot capture=0 herdr=off", [])
     d = _dir(tmp_path, "fade", [("done", 700)])
     assert selftest(app, d)[:3] == ("idle", "dot idle", "none")
     r = subprocess.run([str(app), "--selftest"], capture_output=True, text=True, timeout=10,

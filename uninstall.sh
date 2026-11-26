@@ -2,11 +2,12 @@
 # Agent light uninstaller (README.md): reverses install.sh.
 #   ./uninstall.sh [--claude-dir DIR ...] [--purge]
 # Removes the five hooks from each <claude-dir>/settings.json (a backup first), then unloads and removes the
-# LaunchAgent. Without --claude-dir: the config dirs install.sh recorded, else $CLAUDE_CONFIG_DIR, else ~/.claude.
-# An error in one config dir does not stop the others; the errors are summed up at the end (exit 1).
-# The state dir (config, hook.sh copy, app, sessions, logs) stays unless --purge, which deletes this tool's files in
-# it and then the dir when nothing else is left. It refuses a dir install.sh did not mark, and keeps everything while
-# a settings.json still points at the hook.
+# LaunchAgent and ends the sessions herdr.py was showing. Without --claude-dir: the config dirs install.sh recorded,
+# else $CLAUDE_CONFIG_DIR, else ~/.claude. An error in one config dir does not stop the others; the errors are summed
+# up at the end (exit 1).
+# The state dir (config, hook.sh and herdr.py copies, app, sessions, logs) stays unless --purge, which deletes this
+# tool's files in it and then the dir when nothing else is left. It refuses a dir install.sh did not mark, and keeps
+# everything while a settings.json still points at the hook.
 #   --settings-only   only the settings step (one Claude config dir out, the rest stays)
 #   --no-app          leave the LaunchAgent alone, as on Linux (tests)
 set -euo pipefail
@@ -26,7 +27,7 @@ while [ $# -gt 0 ]; do
     --purge) purge=1; shift ;;
     --settings-only) settings_only=1; shift ;;
     --no-app) no_app=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -42,6 +43,7 @@ ours() {
   case "$1" in
     "$MARKER"|config|hook.sh|.hook.sh.new|AgentLight|.AgentLight.new|app.log|hook.log|hook.log.tmp.*) return 0 ;;
     claude-dirs|claude-dirs.new|*.json|*.pushed|.*.tmp.*|.DS_Store) return 0 ;;
+    herdr.py|.herdr.py.new|herdr.state|herdr.lock|herdr.log|herdr.log.tmp.*) return 0 ;;
   esac
   return 1
 }
@@ -101,6 +103,11 @@ if [ "$settings_only" = 0 ]; then
   if [ "$no_app" = 0 ] && [ "$(uname -s)" = Darwin ]; then
     if launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null; then echo "menu bar app: unloaded"; fi
     rm -f "$PLIST"
+  fi
+  # the app ends the remote sessions when it quits; without it (--no-app, or it was not running) herdr.py does here,
+  # so no push of theirs is left timed. It calls no herdr for this.
+  if [ -f "$DIR/herdr.state" ] && [ -f "$DIR/herdr.py" ] && command -v python3 >/dev/null; then
+    AGENT_LIGHT_DIR="$DIR" python3 -I "$DIR/herdr.py" stop || true
   fi
   if [ "$purge" = 0 ]; then
     echo "state dir kept: $DIR (--purge removes it)"

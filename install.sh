@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Agent light installer (README.md), per Mac and per Claude Code config dir:
 #   ./install.sh [--claude-dir DIR ...]
-# Builds the menu bar app, copies hook.sh into the state dir (the settings point at that copy, so the checkout may
-# move), writes the config once, loads the LaunchAgent, adds the five hooks to each <claude-dir>/settings.json.
-# Without --claude-dir: $CLAUDE_CONFIG_DIR, else ~/.claude. Run again to upgrade: the app rebuilt, hook.sh replaced,
-# the LaunchAgent reloaded, the config kept as it is.
+# Builds the menu bar app, copies hook.sh and herdr.py into the state dir (the settings point at that copy, so the
+# checkout may move), writes the config once, loads the LaunchAgent, adds the five hooks to each
+# <claude-dir>/settings.json. Without --claude-dir: $CLAUDE_CONFIG_DIR, else ~/.claude. Run again to upgrade: the app
+# rebuilt, hook.sh and herdr.py replaced, the LaunchAgent reloaded, the config kept as it is.
 #   --print           print the settings block instead of changing settings.json files
 #   --settings-only   only the settings step (a further Claude config dir on a Mac that has the rest; tests)
 #   --no-app          no menu bar app and no LaunchAgent, as on Linux (tests)
@@ -56,6 +56,12 @@ default_config() {
 # {key} leave this Mac, and {key} holds the short hostname unless AGENT_LIGHT_KEY is set:
 # AGENT_LIGHT_PUSH_CMD=ssh -o BatchMode=yes -o ConnectTimeout=5 myhost "notify send --key {key} --priority {priority} --title '{title}' --text '{label}'"
 # AGENT_LIGHT_CLEAR_CMD=ssh -o BatchMode=yes -o ConnectTimeout=5 myhost "notify clear --key {key}"
+#
+# Sessions on saved herdr machines (README.md, "Sessions on other machines"): off unless set to remote; the app reads
+# AGENT_LIGHT_HERDR and the interval at its start. A list of machines (labels or ids, comma-separated) limits it.
+# AGENT_LIGHT_HERDR=remote
+# AGENT_LIGHT_HERDR_INTERVAL=5
+# AGENT_LIGHT_HERDR_MACHINES=box
 AGENT_LIGHT_PUSH_CMD=
 AGENT_LIGHT_CLEAR_CMD=
 EOF
@@ -85,6 +91,7 @@ ours() {
   case "$1" in
     "$MARKER"|config|hook.sh|.hook.sh.new|AgentLight|.AgentLight.new|app.log|hook.log|hook.log.tmp.*) return 0 ;;
     claude-dirs|claude-dirs.new|*.json|*.pushed|.*.tmp.*|.DS_Store) return 0 ;;
+    herdr.py|.herdr.py.new|herdr.state|herdr.lock|herdr.log|herdr.log.tmp.*) return 0 ;;
   esac
   return 1
 }
@@ -135,6 +142,10 @@ if [ "$settings_only" = 0 ]; then
   state_dir
   cp "$HERE/hook.sh" "$DIR/.hook.sh.new" && chmod 755 "$DIR/.hook.sh.new" && mv -f "$DIR/.hook.sh.new" "$DIR/hook.sh"
   echo "hook: $DIR/hook.sh"
+  # the herdr reader: inert unless AGENT_LIGHT_HERDR=remote (the app runs it then)
+  cp "$HERE/herdr.py" "$DIR/.herdr.py.new" && chmod 755 "$DIR/.herdr.py.new" &&
+    mv -f "$DIR/.herdr.py.new" "$DIR/herdr.py"
+  echo "herdr reader: $DIR/herdr.py (used only with AGENT_LIGHT_HERDR=remote)"
 
   if [ ! -e "$DIR/config" ]; then
     (umask 077; default_config >"$DIR/config")

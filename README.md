@@ -26,9 +26,10 @@ Order: red first, then green, then cyan; oldest first within a state. A finished
 
 The menu bar item is one dot: red while any session waits, else cyan while any works, green when every shown
 session is done, dim grey when there is none. Its menu has one line per session in the same order, with the folder
-name, the state in words and how long, for example `my-project: needs input, 6 min`. Two sessions in folders of the
-same name get the first 4 characters of the session id: `my-project (4f1a)`. Then Quit. The app itself makes no
-sounds and sends no notifications.
+name, the state in words and how long, for example `my-project: needs input, 6 min`. A session on another machine
+(see [Sessions on other machines](#sessions-on-other-machines-herdr)) has the machine's name in front:
+`box: my-project: needs input, 6 min`. Two sessions whose names are still the same get the first 4 characters of the
+session id: `my-project (4f1a)`. Then Quit. The app itself makes no sounds and sends no notifications.
 
 With `AGENT_LIGHT_BAR=strip` the menu bar item is a strip of 8 dots shared out among the sessions instead (one
 session has all 8, three have 3, 3 and 2), at most 8 sessions, then `+N`.
@@ -39,6 +40,8 @@ session has all 8, three have 3, 3 and 2), at most 8 sessions, then `+N`.
 - The Command Line Tools for `swiftc` (`xcode-select --install`), or Xcode.
 - bash 3.2 or later (the stock `/bin/bash` is enough), python3 (the one of the Command Line Tools is enough).
 - Claude Code with hooks.
+- Only for [sessions on other machines](#sessions-on-other-machines-herdr), which are off by default: herdr on this
+  Mac with those machines saved. Written against herdr 0.9.5.
 
 Verified with macOS 27.2, Swift 6.4, bash 3.2.57 and Claude Code 2.1.323. Older versions are untested.
 
@@ -73,10 +76,12 @@ needs sudo.
    It is marked as this tool's by a file `.agent-light`. An existing dir without that file is used only when
    everything in it has one of this tool's file names; otherwise the installer stops. In it:
    - `hook.sh`, a copy (the settings point at the copy, so the checkout may move or go)
+   - `herdr.py`, a copy, used only when you switch on [sessions on other machines](#sessions-on-other-machines-herdr)
    - `config`, written once and never overwritten
    - `AgentLight`, the app
    - `claude-dirs`, the config dirs the hooks were added to (for `uninstall.sh`)
-   - later: one `<session>.json` per session, `<session>.pushed` while a push is out, `hook.log`, `app.log`
+   - later: one `<session>.json` per session, `<session>.pushed` while a push is out, `hook.log`, `app.log`; with
+     herdr switched on also `herdr.state`, `herdr.lock` and `herdr.log`
 2. In each `settings.json`, five hooks appended to whatever hooks are there (an entry already there is not added
    twice). The command is the absolute path of the copy in the state dir (shown here with `~`):
 
@@ -102,7 +107,8 @@ needs sudo.
 ./uninstall.sh --purge    # and the state dir
 ```
 
-It removes the five hooks from each `settings.json` (a backup first), then unloads and removes the LaunchAgent.
+It removes the five hooks from each `settings.json` (a backup first), then unloads and removes the LaunchAgent and
+ends the sessions of other machines the light was showing (their pushes taken back; herdr is not asked for this).
 Without `--claude-dir` it uses the config dirs `install.sh` recorded, else `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 An error in one config dir does not stop the others; the failed ones are listed at the end and the exit code is 1.
 
@@ -113,9 +119,10 @@ options: `--settings-only` takes one config dir out and leaves the rest; `--no-a
 
 ## Config
 
-`~/.local/state/agent-light/config`, one `KEY=value` per line. `hook.sh` reads it on each call, the app once at its
-start. It is parsed, never sourced; the first line of a key counts, and the environment wins over the file. The
-LaunchAgent passes only `AGENT_LIGHT_DIR`, so for the app's keys the file is the place. After changing an app key, restart the app:
+`~/.local/state/agent-light/config`, one `KEY=value` per line. `hook.sh` reads it on each call, `herdr.py` (the
+reader in the table) on each run, the app once at its start. It is parsed, never sourced; the first line of a key
+counts, and the environment wins over the file. The LaunchAgent passes only `AGENT_LIGHT_DIR`, so for the app's keys
+the file is the place. After changing an app key, restart the app:
 `launchctl kickstart -k gui/$(id -u)/io.github.agent-light`.
 
 | key | read by | default | meaning |
@@ -132,6 +139,12 @@ LaunchAgent passes only `AGENT_LIGHT_DIR`, so for the app's keys the file is the
 | `AGENT_LIGHT_CAPTURE` | app | `0` | `0` asks macOS to leave the pill out of screen sharing and screenshots, `1` does not ask |
 | `AGENT_LIGHT_PILL` | app | `40` | how dark the pill is, in percent: `0` only the dots, `100` solid black |
 | `AGENT_LIGHT_SCALE` | app | `110` | the pill's size against the menu bar's dots, in percent (`100` to `300`) |
+| `AGENT_LIGHT_HERDR` | app, reader | `off` | `remote` shows the agents of your saved herdr machines, see below |
+| `AGENT_LIGHT_HERDR_INTERVAL` | app | `5` | seconds between two reads of herdr (`2` to `3600`) |
+| `AGENT_LIGHT_HERDR_MACHINES` | reader | empty: every enabled one | the saved machines to read, labels or ids, comma-separated |
+| `AGENT_LIGHT_HERDR_GRACE` | reader | `60` | seconds a machine may not answer before its sessions are no longer shown |
+| `AGENT_LIGHT_HERDR_TIMEOUT` | reader | `10` | seconds one herdr call may take before it is stopped (`1` to `300`) |
+| `AGENT_LIGHT_HERDR_BIN` | reader | `herdr` on PATH or in the usual places | the herdr program, as a path |
 
 A value other than the ones named is the default. Two variables only work from the environment: `AGENT_LIGHT_DIR`
 (the state dir, for `install.sh` and `uninstall.sh`; the installed hook finds its own dir) and `AGENT_LIGHT_JSON`
@@ -177,10 +190,82 @@ AGENT_LIGHT_CLEAR_CMD=ssh -o BatchMode=yes -o ConnectTimeout=5 myhost "notify cl
 `{key}` contains this Mac's short hostname unless `AGENT_LIGHT_KEY` is set; set it if the hostname should not leave
 the machine.
 
+## Sessions on other machines (herdr)
+
+Off unless you switch it on. A Claude Code session on another machine does not reach the light by itself: its hooks
+would write on that machine. If you drive such sessions from [herdr](https://herdr.dev) on this Mac, with the
+machines saved in herdr (`herdr machine add`), herdr here already knows the state of every agent on them, and the
+light can read it from there. In the config:
+
+```
+AGENT_LIGHT_HERDR=remote
+```
+
+then restart the app (`launchctl kickstart -k gui/$(id -u)/io.github.agent-light`). Switching back to `off` takes
+effect at the next read, without a restart: the remote sessions are taken out.
+
+**What it reads.** Every `AGENT_LIGHT_HERDR_INTERVAL` seconds (5) the app runs `herdr.py` from the state dir, off
+its main thread and one run at a time. It asks herdr on this Mac for the saved machines (`herdr machine list --json`)
+and then, side by side, for the agents of every enabled one, or of the ones `AGENT_LIGHT_HERDR_MACHINES` names
+(`herdr --machine <id> agent list`). Both only read; herdr uses its own SSH connection to the machine and needs no
+herdr window open. Of each agent it uses the pane id, the state, the working folder and two counters herdr keeps.
+Every agent herdr tracks is shown, Claude Code or another. It is a script the app starts rather than code in the app
+or a LaunchAgent of its own: there is no second background item, it stops with the app, a herdr that hangs holds up
+only that run (each call is stopped after its timeout, and the app stops a run that takes two minutes), and the
+pushes stay the hook's.
+
+**Only remote machines.** herdr's Local machine is not read. A session on this Mac reaches the light through its
+hooks, which are the more exact source (herdr reads an agent's state from its screen), and reading both would show
+it twice. A saved machine that is in fact this Mac would show its sessions twice as well; leave it out with
+`AGENT_LIGHT_HERDR_MACHINES`.
+
+**How a remote agent becomes a session.** `herdr.py` feeds each change into `hook.sh` as the event it stands for,
+with a session id made from the machine and the pane: the same across reads, and two sessions for the same pane id on
+two machines. So a remote session is a file in the state dir like any other, with one more field, `machine`, and is
+drawn, ordered and faded like a local one.
+
+| herdr's state | the light |
+|---|---|
+| `working` | working |
+| `blocked`: a permission prompt or a question | waiting |
+| `done`: finished, not yet looked at in herdr | done |
+| `idle` | done, once the light has seen this agent at work; an agent that only ever sat idle is not shown |
+| `unknown` | not shown |
+
+A pane that closes, or whose agent leaves, ends its session as `SessionEnd` does. In the menu a remote session reads
+`box: my-project: needs input, 6 min`: the machine's label in herdr, then the folder name of the agent's working
+folder.
+
+**Pushes** work as for a local session, because `hook.sh` runs them: a remote session that waits for
+`AGENT_LIGHT_PUSH_AFTER_WAITING` seconds pushes once, and the next change of its state takes the push back. `{label}`
+is its folder name, as for a local session (the machine is not in it); `{key}` is this Mac's part and the session's
+own 8 characters.
+
+**When a machine does not answer** (herdr missing, the machine unreachable, a call longer than
+`AGENT_LIGHT_HERDR_TIMEOUT`, an answer that is not an agent list), its sessions stay as they were until it has not
+answered for `AGENT_LIGHT_HERDR_GRACE` seconds (60); then they end, their pushes taken back. An answer that cannot be
+read changes nothing. Each new kind of problem is one line in `herdr.log`, and so is the machine answering again.
+herdr runs without a terminal and without stdin, and ssh is told never to ask for a passphrase: a machine that needs
+you to log in again fails until you have (`herdr machine reconnect <label>` in a terminal), it never asks.
+
+When the app quits, the remote sessions end with it, pushes taken back: the light shows only what it is reading. At
+the next start it reads them again, their times counted from then.
+
+**What it cannot know.**
+- How long an agent was in its state before the light saw the change: the time counts from the read that saw it, and
+  from the app's start for an agent already in that state. A finished agent you had already looked at in herdr
+  (`idle`) is not shown after a restart of the app.
+- A state shorter than the interval. Two counters catch the main cases: a turn that started and finished between two
+  reads still starts a new done stretch (and its push timer), a question answered and asked again a new waiting one.
+- What herdr cannot see: it reads the state from the agent's screen, and a question it does not recognise yet shows
+  as idle, not blocked.
+- A machine renamed in herdr keeps its old name in the menu until its session's state next changes.
+
 ## What leaves the machine
 
 Nothing, by default. The hook and the app write and read files in the state dir only, and neither opens a network
-connection.
+connection. With `AGENT_LIGHT_HERDR=remote` the app runs herdr every few seconds, and herdr asks each saved machine
+for its agent list over its SSH connection; nothing else is sent.
 
 When you set a push command, it sends what you put in it. Through the placeholders that can be the reduced folder
 name, the title, the priority and the key (with the short hostname, see above); never a prompt, a full path or a
@@ -204,7 +289,7 @@ The light relies on these Claude Code hook events:
 | `Stop` | done | the turn finished |
 | `SessionEnd` | end | the session's file is removed, its push taken back |
 
-Of the hook's input only `session_id` and `cwd` are used. The input arrives on stdin, is copied into a private file
+Of the hook's input only `session_id` and `cwd` are used (and `agent_light_machine`, which only `herdr.py` sets). The input arrives on stdin, is copied into a private file
 in the state dir (mode 600), parsed from there and deleted at once. The hook never prints, always exits 0 and
 returns in well under a second; a push waits in a detached process.
 
@@ -219,6 +304,8 @@ returns in well under a second; a push waits in a detached process.
   Quit, `launchctl kickstart gui/$(id -u)/io.github.agent-light` starts it again.
 - No push: run the line from the config by hand with the placeholders filled in, then the clear line with the same
   key. Check that the delay keys are not `0`.
+- No remote sessions: `herdr.log` in the state dir says why; `herdr --machine <label> agent list` shows what herdr
+  reports; the selftest's switches line says `herdr=remote` when the app reads it (after a restart).
 - Hooks not firing: `./install.sh --print` shows the block that should be in `settings.json`; `/hooks` in Claude Code
   shows what a session loaded.
 
@@ -231,7 +318,8 @@ returns in well under a second; a push waits in a detached process.
   version and on how the capture is made; do not count on it to keep the pill out of a recording.
 - A session that ended without `SessionEnd` (a crash, a killed terminal) stays in the menu until its file is 24 hours
   old.
-- Only sessions on this Mac show. A session on another machine writes its state there.
+- A session on another machine shows only through herdr ([above](#sessions-on-other-machines-herdr)); otherwise its
+  hooks write its state there.
 - The app reads its config once, at start.
 
 ## Credit
