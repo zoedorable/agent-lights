@@ -615,6 +615,19 @@ def test_herdr_states(remote):
     assert [rstate(remote, f"w1:p{i}") for i in range(1, 4)] == [None, "waiting", "done"]
 
 
+def test_herdr_any_agent_name(remote):
+    """Every agent herdr lists is a session, whatever it calls itself: `claude`, `claude-max` (a Claude Code pane
+    that reports itself under an account's name), another agent, or no name at all."""
+    items = [{"agent": name, "agent_status": "working", "cwd": f"/home/u/dev/p{i}", "pane_id": f"w1:p{i}",
+              "state_change_seq": 1} for i, name in enumerate(["claude", "claude-max", "claude-pro", "codex"])]
+    items.append({"agent_status": "blocked", "cwd": "/home/u/dev/p4", "pane_id": "w1:p4", "state_change_seq": 1})
+    (Path(remote["FAKE_HERDR"]) / "agents-m1.json").write_text(
+        json.dumps({"result": {"agents": items, "type": "agent_list"}}))
+    reader(remote)
+    assert [rstate(remote, f"w1:p{i}") for i in range(5)] == ["working"] * 4 + ["waiting"]
+    assert state(remote, rsid("m1", "w1:p1"))["label"] == "p1"  # claude-max
+
+
 def test_herdr_turns_between_two_polls(remote):
     """What happened between two polls, told by herdr's counters: a turn that finished, a question asked again."""
     set_agents(remote, "m1", ("w1:p1", "idle", "/a/one", 2, None), ("w1:p2", "done", "/a/two", 7, 7),

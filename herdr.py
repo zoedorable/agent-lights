@@ -165,7 +165,8 @@ def count(v):
 
 def agents(out):
     """{pane_id: (agent_status, cwd, state_change_seq, completion_seq)} from `agent list`, or None when the answer
-    is not an agent list (then nothing is changed)."""
+    is not an agent list (then nothing is changed). Every agent counts: its name (`claude`, `claude-max` for a pane
+    that reports itself under an account's name, another agent) is not looked at."""
     try:
         data = json.loads(out)
     except ValueError:

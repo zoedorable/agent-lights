@@ -209,7 +209,8 @@ its main thread and one run at a time. It asks herdr on this Mac for the saved m
 and then, side by side, for the agents of every enabled one, or of the ones `AGENT_LIGHT_HERDR_MACHINES` names
 (`herdr --machine <id> agent list`). Both only read; herdr uses its own SSH connection to the machine and needs no
 herdr window open. Of each agent it uses the pane id, the state, the working folder and two counters herdr keeps.
-Every agent herdr tracks is shown, Claude Code or another. It is a script the app starts rather than code in the app
+Every agent herdr lists is shown; its name is not looked at, so `claude`, a Claude Code pane that reports itself under
+another name such as `claude-max`, and other agents all count. It is a script the app starts rather than code in the app
 or a LaunchAgent of its own: there is no second background item, it stops with the app, a herdr that hangs holds up
 only that run (each call is stopped after its timeout, and the app stops a run that takes two minutes), and the
 pushes stay the hook's.
