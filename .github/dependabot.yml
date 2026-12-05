@@ -1,0 +1,17 @@
+# Version updates for the two things this repo pins: the GitHub Actions of the test workflow and the dev
+# dependencies in uv.lock. A cooldown keeps a release that is a few hours old out of the pull requests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
