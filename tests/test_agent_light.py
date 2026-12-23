@@ -87,7 +87,7 @@ def test_events_write_and_remove(env, parser):
         hook(env, event, s, AGENT_LIGHT_JSON=parser)
         got = state(env, "abc-123")
         assert got["state"] == event and got["label"] == "my-project" and abs(got["since"] - time.time()) < 5
-        assert set(got) == {"state", "since", "label"}
+        assert set(got) == {"state", "since", "label", "pid", "started"}
     hook(env, "end", s, AGENT_LIGHT_JSON=parser)
     assert state(env, "abc-123") is None
     assert not [p for p in sdir(env).iterdir() if p.name.startswith(".")]  # no temp file left
@@ -114,7 +114,8 @@ def test_machine_of_a_remote_session(env, parser):
          AGENT_LIGHT_JSON=parser)
     hook(env, "done", {"session_id": "4f1a-local", "cwd": "/x/y", "agent_light_machine": "box"},
          AGENT_LIGHT_JSON=parser)
-    assert set(state(env, "1a1b2c3d-herdr")) == set(state(env, "4f1a-local")) == {"state", "since", "label"}
+    assert set(state(env, "1a1b2c3d-herdr")) == {"state", "since", "label"}
+    assert set(state(env, "4f1a-local")) == {"state", "since", "label", "pid", "started"}
 
 
 @pytest.mark.parametrize("stdin", ["", "not json", "[1,2]", '{"cwd": "/a"}', '{"session_id": "///"}'])
@@ -510,6 +511,143 @@ def test_log_is_capped(env):
     (d / "hook.log").write_text("x" * 100 + "\n" * 1 + ("line\n" * 20000))
     hook(env, "working", "")
     assert (d / "hook.log").stat().st_size < 65536 and "no session_id" in (d / "hook.log").read_text()
+
+
+# groups: AGENT_LIGHT_GROUP in the session's environment
+
+@pytest.mark.parametrize("name,want", [
+    ("my-group", "my-group"),
+    ("Night build (2)", "Night-build-2-"),
+    ("-rf", "rf"),
+    ("x" * 50, "x" * 40),
+    ("ü", "session"),
+    ('a","state":"waiting', "a-state-waiting"),  # cannot add to the file
+    ("a'; touch pwned; '$(touch pwned)`touch pwned`\n\\", "a-touch-pwned-touch-pwned-touch-pwned-"),
+])
+def test_group_from_the_environment_reduced_like_a_label(env, tmp_path, name, want):
+    hook(env, "working", {"session_id": "s", "cwd": "/x/y"}, cwd=str(tmp_path), AGENT_LIGHT_GROUP=name)
+    got = state(env, "s")
+    assert (got["group"], got["state"], got["label"]) == (want, "working", "y")
+    assert not (tmp_path / "pwned").exists()
+
+
+def test_no_group_without_the_variable(env):
+    """Neither from the config file (that would group every session), nor from an empty variable, nor for a session on
+    another machine (the environment there is the reader's)."""
+    d = sdir(env)
+    d.mkdir()
+    (d / "config").write_text("AGENT_LIGHT_GROUP=all\n")
+    hook(env, "done", {"session_id": "a"})
+    hook(env, "done", {"session_id": "b"}, AGENT_LIGHT_GROUP="")
+    hook(env, "done", {"session_id": "0a1b2c3d-herdr", "agent_light_machine": "box"}, AGENT_LIGHT_GROUP="g")
+    assert ["group" in state(env, s) for s in ("a", "b", "0a1b2c3d-herdr")] == [False] * 3
+
+
+# dead sessions: the agent's process, kept in the session's file
+
+@pytest.fixture
+def agents(env):
+    """agents(env, event, sid, ...) starts a process that is no shell, runs the hook as its agent and stays; the
+    Popen is returned once the hook is through."""
+    started = []
+
+    def start(e, event, sid, **extra):
+        code = ("import subprocess, sys, time\n"
+                "subprocess.run(['bash', sys.argv[1], sys.argv[2]], input=sys.argv[3].encode())\n"
+                "print('ready', flush=True)\ntime.sleep(60)")
+        p = subprocess.Popen([sys.executable, "-c", code, str(HOOK), event,
+                              json.dumps({"session_id": sid, "cwd": "/x/y"})],
+                             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env={**e, **extra})
+        started.append(p)
+        assert p.stdout.readline() == b"ready\n"
+        return p
+
+    yield start
+    for p in started:
+        p.kill()
+        p.wait()
+        p.stdout.close()
+
+
+def kill(p):
+    p.kill()
+    p.wait()
+
+
+def mark(env):
+    sdir(env).mkdir(exist_ok=True)
+    (sdir(env) / MARKER).write_text("x\n")
+
+
+def rewrite(env, sid, **fields):
+    """The session's file with other values, in the form hook.sh writes."""
+    p = sdir(env) / f"{sid}.json"
+    p.write_text(json.dumps({**json.loads(p.read_text()), **fields}, separators=(",", ":")) + "\n")
+
+
+def test_the_agent_is_the_first_ancestor_that_is_no_shell(env, tmp_path):
+    script = tmp_path / "wrapper.sh"  # a shell under a name of its own
+    script.write_text(f"#!/bin/sh\n/bin/sh -c 'bash \"{HOOK}\" working; :'\n:\n")
+    script.chmod(0o755)
+    r = subprocess.run([str(script)], input='{"session_id": "s"}', text=True, env=env, timeout=10)
+    assert r.returncode == 0 and state(env, "s")["pid"] == os.getpid()
+
+
+def test_dead_session_removed_and_its_push_taken_back(env, tmp_path, agents):
+    e, log = push_env(env, tmp_path)
+    mark(e)
+    dead, alive = agents(e, "waiting", "dead"), agents(e, "waiting", "alive")
+    assert state(e, "dead")["pid"] == dead.pid and state(e, "alive")["pid"] == alive.pid
+    (sdir(e) / "old.json").write_text(f'{{"state":"waiting","since":{int(time.time())},"label":"no pid"}}\n')
+    assert wait_for(lambda: sorted(lines(log)) == ["push cc-test-alive", "push cc-test-dead"])
+    kill(dead)
+    hook(e, "working", {"session_id": "s"})
+    assert sorted(p.name for p in sdir(e).glob("*.json")) == ["alive.json", "old.json", "s.json"]
+    assert wait_for(lambda: lines(log)[2:] == ["clear cc-test-dead"])
+    assert not (sdir(e) / "dead.pushed").exists() and (sdir(e) / "alive.pushed").exists()
+
+
+def test_pid_given_to_another_process_is_a_dead_session(env):
+    mark(env)
+    hook(env, "working", {"session_id": "a"})
+    hook(env, "working", {"session_id": "b"})
+    rewrite(env, "a", started="Wed Dec 3 08:05:09 2025" if sys.platform == "darwin" else "1")
+    hook(env, "working", {"session_id": "s"})
+    assert state(env, "a") is None and state(env, "b")["pid"] == os.getpid()
+
+
+def test_others_files_kept_in_an_unmarked_dir(env, agents):
+    kill(agents(env, "waiting", "dead"))
+    hook(env, "working", {"session_id": "s"})
+    assert state(env, "dead")["state"] == "waiting"
+
+
+def test_resumed_after_a_crash_is_a_new_stretch(env, agents):
+    """The same session id in a new process, in the state the crash left: written anew, or it would stay dead."""
+    kill(agents(env, "working", "s"))
+    rewrite(env, "s", since=1000000000)
+    hook(env, "working", {"session_id": "s"})
+    assert state(env, "s")["pid"] == os.getpid() and state(env, "s")["since"] > 1000000000
+
+
+def test_no_push_for_a_dead_session(env, tmp_path, agents):
+    e, log = push_env(env, tmp_path)
+    p = agents(e, "waiting", "dead")
+    hook(e, "waiting", {"session_id": "alive"})
+    kill(p)
+    assert wait_for(lambda: lines(log) == ["push cc-test-alive"])
+    time.sleep(1)
+    assert len(lines(log)) == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ps is used on macOS only")
+def test_nobody_is_dead_when_ps_does_not_answer(env, agents):
+    mark(env)
+    kill(agents(env, "waiting", "dead"))
+    stand_in(env, "ps", "exit 1")
+    hook(env, "working", {"session_id": "s", "cwd": "/x/y"})
+    assert state(env, "dead")["state"] == "waiting"
+    assert set(state(env, "s")) == {"state", "since", "label"}  # and a session without a pid is as good as before
 
 
 # the herdr reader (herdr.py): a stand-in herdr first on PATH answers from files; the reader feeds hook.sh
@@ -1396,3 +1534,76 @@ def test_app_selftest_empty_and_fade_override(app, tmp_path):
     r = subprocess.run([str(app), "--selftest"], capture_output=True, text=True, timeout=10,
                        env={**APP_ENV, "AGENT_LIGHT_DIR": str(d), "AGENT_LIGHT_DONE_FADE": "1000"})
     assert r.stdout.splitlines()[:3] == ["done", "dot done", "done"]
+
+
+def _groups(tmp_path, name, sessions):
+    """sessions: (state, age, label, group or None, further fields); the ids are a0, a1, ..."""
+    d = tmp_path / name
+    d.mkdir()
+    now = int(time.time())
+    for i, (st, age, label, group, *more) in enumerate(sessions):
+        s = {"state": st, "since": now - age, "label": label, **(more[0] if more else {})}
+        (d / f"a{i}.json").write_text(json.dumps({**s, "group": group} if group else s))
+    return d
+
+
+@pytest.mark.parametrize("members,light,menu", [
+    ([("working", 5), ("working", 50)], "working", ["g: 2 working"]),
+    ([("done", 5), ("done", 50)], "done", ["g: 2 finished"]),
+    ([("waiting", 65)], "waiting", ["g: 1 needs input", "  p0: needs input, 1 min"]),
+    ([("done", 5), ("working", 50), ("done", 9)], "working", ["g: 1 working, 2 finished"]),  # not green yet
+    ([("working", 5), ("waiting", 5), ("done", 5), ("waiting", 200)], "waiting",
+     ["g: 2 needs input, 1 working, 1 finished", "  p3: needs input, 3 min", "  p1: needs input, now"]),
+    ([("done", 5), ("done", 700)], "done", ["g: 2 finished"]),  # green until the last finish has faded (600 s)
+    ([("working", 5), ("done", 700)], "working", ["g: 1 working, 1 finished"]),
+    ([("done", 800), ("done", 700)], "idle", ["g: 2 finished"]),  # not drawn, still listed
+])
+def test_app_group_is_one_block(app, tmp_path, members, light, menu):
+    d = _groups(tmp_path, "group", [(st, age, f"p{i}", "g") for i, (st, age) in enumerate(members)])
+    row = "none" if light == "idle" else light
+    assert selftest(app, d)[:3] == (light, f"dot {light}", row) and selftest(app, d)[4] == menu
+    assert selftest(app, d, AGENT_LIGHT_EDGE="off")[1] == ("hollow" if light == "idle" else light)
+
+
+def test_app_two_groups_beside_single_sessions(app, tmp_path):
+    d = _groups(tmp_path, "two", [
+        ("working", 90, "x", "one"), ("done", 5, "x", "one"), ("waiting", 70, "x", "two"), ("done", 8, "x", "two"),
+        ("done", 30, "x", None), ("waiting", 200, "solo", None), ("working", 5, "one", None)])
+    word, bar, row, _, menu = selftest(app, d)
+    assert (word, bar, row) == ("waiting", "dot waiting", "waiting waiting done working working")
+    # two sessions called x get a line, and so their ids; the ones only counted do not matter for that
+    assert menu == ["solo: needs input, 3 min", "two: 1 needs input, 1 finished", "  x (a2): needs input, 1 min",
+                    "x (a4): finished, now", "one: 1 working, 1 finished", "one: working, now"]
+
+
+def test_app_more_counts_blocks(app, tmp_path):
+    d = _groups(tmp_path, "more", [("working", 5, "p", "g")] * 9 + [("working", 5, "p", None)] * 7)
+    assert selftest(app, d)[2] == " ".join(["working"] * 6) + " +2"
+    assert selftest(app, d, AGENT_LIGHT_EDGE="off")[1] == " ".join(["working"] * 8)
+
+
+def test_app_finished_groups_in_the_order_of_their_last_finish(app, tmp_path):
+    d = _groups(tmp_path, "order", [("done", 500, "p", "late"), ("done", 5, "p", "late"), ("done", 60, "p", None)])
+    assert selftest(app, d)[4] == ["p: finished, 1 min", "late: 2 finished"]
+
+
+def test_app_does_not_draw_a_dead_session(app, env, agents):
+    """The files as hook.sh writes them, so the app and the hook mean the same start time."""
+    for sid in ("alive", "dead", "reused", "zombie"):
+        p = agents(env, "waiting", sid, AGENT_LIGHT_GROUP="g; $(x)")
+        if sid == "dead":
+            kill(p)
+        elif sid == "zombie":
+            p.kill()
+            assert wait_for(lambda: "Z" in subprocess.run(["ps", "-o", "stat=", "-p", str(p.pid)],
+                                                          capture_output=True, text=True).stdout)
+    rewrite(env, "reused", started="Wed Dec 3 08:05:09 2025")
+    word, bar, row, _, menu = selftest(app, sdir(env), TZ="Asia/Tokyo", LC_ALL="de_DE.UTF-8")
+    assert (word, row, menu) == ("waiting", "waiting", ["g-x-: 1 needs input", "  y: needs input, now"])
+
+
+def test_app_pid_it_cannot_judge(app, tmp_path):
+    """No start time, or one in another form: drawn as a file without a pid is."""
+    d = _groups(tmp_path, "odd", [("working", 5, "p", None, {"pid": 99999999}), ("working", 5, "q", None,
+                {"pid": 99999999, "started": "12345"}), ("working", 5, "r", None, {"pid": "x", "started": 1})])
+    assert selftest(app, d)[2] == "working working working"

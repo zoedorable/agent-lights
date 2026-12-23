@@ -31,8 +31,53 @@ name, the state in words and how long, for example `my-project: needs input, 6 m
 `box: my-project: needs input, 6 min`. Two sessions whose names are still the same get the first 4 characters of the
 session id: `my-project (4f1a)`. Then Quit. The app itself makes no sounds and sends no notifications.
 
+Sessions you start as one [group](#groups) share one block and one menu line. A session whose Claude Code process is
+gone, killed or crashed, is no longer drawn (see [Sessions that died](#sessions-that-died)).
+
 With `AGENT_LIGHT_BAR=strip` the menu bar item is a strip of 8 dots shared out among the sessions instead (one
 session has all 8, three have 3, 3 and 2), at most 8 sessions, then `+N`.
+
+## Groups
+
+When one job runs in many sessions, for example a script that starts several at once, they can be one light instead
+of a row of blocks and a `+N`. Give them the same `AGENT_LIGHT_GROUP` in their environment:
+
+```
+AGENT_LIGHT_GROUP=nightly-build claude
+```
+
+The group is one block, under the menu bar and in the menu bar's strip, and `+N` counts it as one:
+
+| the group's block | when |
+|---|---|
+| red | any of its sessions waits |
+| cyan | none waits, any works |
+| green | all have finished |
+| gone | `AGENT_LIGHT_DONE_FADE` (an hour) after the last one finished |
+
+The menu has one line for the group with its counts, and under it a line for each of its sessions that waits, so you
+see which one it is:
+
+```
+nightly-build: 1 needs input, 6 working, 8 finished
+    my-project: needs input, 6 min
+```
+
+The name is reduced as `{label}` is (see [The push](#the-push)): `[A-Za-z0-9._-]`, at most 40 characters. A
+session's group is written with its next change of state. What a session starts inherits its environment, so a
+`claude` started from a session of the group is in the group too. The variable counts only in a session's environment,
+never in the config file, where it would put every session into one group. Pushes stay per session, and sessions
+[on other machines](#sessions-on-other-machines-herdr) are never in a group.
+
+## Sessions that died
+
+Claude Code sends `SessionEnd` when a session ends, but not when its process is killed or crashes. So the hook keeps
+the pid and the start time of the session's process in its file: the first process above the hook that is no shell.
+The app does not draw a session whose process is gone, or whose pid belongs to another process by now. The next hook
+call of any session removes its file and takes back its push, and a push still timed for it is not sent.
+
+A file without a pid stays until it is 24 hours old: one written by an older version of the hook, one of a session on
+another machine, or one where no such process was found.
 
 ## Requirements
 
@@ -146,9 +191,10 @@ the file is the place. After changing an app key, restart the app:
 | `AGENT_LIGHT_HERDR_TIMEOUT` | reader | `10` | seconds one herdr call may take before it is stopped (`1` to `300`) |
 | `AGENT_LIGHT_HERDR_BIN` | reader | `herdr` on PATH or in the usual places | the herdr program, as a path |
 
-A value other than the ones named is the default. Two variables only work from the environment: `AGENT_LIGHT_DIR`
-(the state dir, for `install.sh` and `uninstall.sh`; the installed hook finds its own dir) and `AGENT_LIGHT_JSON`
-(the hook's parser for its input, `plutil` or `python3`; `plutil` when present).
+A value other than the ones named is the default. Three variables only work from the environment: `AGENT_LIGHT_DIR`
+(the state dir, for `install.sh` and `uninstall.sh`; the installed hook finds its own dir), `AGENT_LIGHT_JSON`
+(the hook's parser for its input, `plutil` or `python3`; `plutil` when present) and `AGENT_LIGHT_GROUP` (the
+session's [group](#groups)).
 
 ### The push
 
@@ -290,9 +336,10 @@ The light relies on these Claude Code hook events:
 | `Stop` | done | the turn finished |
 | `SessionEnd` | end | the session's file is removed, its push taken back |
 
-Of the hook's input only `session_id` and `cwd` are used (and `agent_light_machine`, which only `herdr.py` sets). The input arrives on stdin, is copied into a private file
-in the state dir (mode 600), parsed from there and deleted at once. The hook never prints, always exits 0 and
-returns in well under a second; a push waits in a detached process.
+Of the hook's input only `session_id` and `cwd` are used (and `agent_light_machine`, which only `herdr.py` sets). The
+input arrives on stdin, is copied into a private file in the state dir (mode 600), parsed from there and deleted at
+once. Besides it, the hook looks up the pid, start time and name of the processes above it (`ps`; `/proc` on Linux).
+The hook never prints, always exits 0 and returns in well under a second; a push waits in a detached process.
 
 ## Troubleshooting
 
@@ -317,8 +364,10 @@ returns in well under a second; a push waits in a detached process.
   `uninstall.sh` while nothing else is changing the same file.
 - The pill asks macOS to be left out of screen sharing and screenshots. Whether that is honoured depends on the macOS
   version and on how the capture is made; do not count on it to keep the pill out of a recording.
-- A session that ended without `SessionEnd` (a crash, a killed terminal) stays in the menu until its file is 24 hours
-  old.
+- The agent is the first process above the hook that is no shell. A hook run through another program that exits right
+  after it (a wrapper of your own that is no shell script) makes the session look dead at once.
+- A pid means something only on the machine that wrote it: do not share one state dir with a container or another
+  machine.
 - A session on another machine shows only through herdr ([above](#sessions-on-other-machines-herdr)); otherwise its
   hooks write its state there.
 - The app reads its config once, at start.
