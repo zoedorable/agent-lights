@@ -9,6 +9,8 @@
 //   cyan dots         working: a comet runs through the session's dots
 //   dim grey dot      in the menu bar: no session drawn (the strip under it is gone then)
 // Red first, then green, then cyan, oldest first within a state; at most 6 blocks under the menu bar, then "+N".
+// Sessions with the same `group` in their files (AGENT_LIGHT_GROUP in their environment) are one block together. A
+// session whose agent process is gone (`pid` and `started` in its file) is not drawn.
 // AGENT_LIGHT_BAR=strip (the default with AGENT_LIGHT_EDGE=off) draws the menu bar strip instead of the dot: the 8
 // dots shared out among the sessions (one session: all 8; three: 3, 3, 2), at most 8, then "+N". No sounds, no
 // notifications.
@@ -76,6 +78,7 @@ struct Session {
     let state: String
     let since: TimeInterval
     var machine: String? = nil  // the herdr machine of a remote session (herdr.py); nil for one on this Mac
+    var group: String? = nil  // AGENT_LIGHT_GROUP of the session's environment, reduced by hook.sh; nil without one
     // what this session contributes to the light; a done fades to idle after doneFade
     func light(now: TimeInterval) -> Light {
         switch state {
@@ -87,6 +90,24 @@ struct Session {
     }
 }
 
+// whether a session's agent process is gone, or its pid belongs to another process by now: the start time in the file
+// is the text hook.sh got from ps, "Wed Dec 3 08:05:09 2025" in UTC. Any doubt (a time not in that form, a process
+// that cannot be looked up) is no.
+func gone(pid: Int32, started: String) -> Bool {
+    guard pid > 0, started.contains(":") else { return false }
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return false }
+    if size == 0 || Int32(info.kp_proc.p_stat) == SZOMB { return true }
+    var at = info.kp_proc.p_starttime.tv_sec, utc = tm()
+    gmtime_r(&at, &utc)
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][Int(utc.tm_wday)]
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Int(utc.tm_mon)]
+    let time = String(format: "%02d:%02d:%02d", utc.tm_hour, utc.tm_min, utc.tm_sec)
+    return "\(day) \(month) \(utc.tm_mday) \(time) \(utc.tm_year + 1900)" != started
+}
+
 func readSessions(_ dir: String, now: TimeInterval) -> [Session] {
     let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
     return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.compactMap { name in
@@ -95,19 +116,52 @@ func readSessions(_ dir: String, now: TimeInterval) -> [Session] {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let state = obj["state"] as? String, let since = (obj["since"] as? NSNumber)?.doubleValue,
               ["working", "waiting", "done"].contains(state), now - since < staleAfter else { return nil }
+        if let pid = (obj["pid"] as? NSNumber)?.int32Value, let started = obj["started"] as? String,
+           gone(pid: pid, started: started) { return nil }
         let machine = (obj["machine"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let group = (obj["group"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return Session(id: String(name.dropLast(5)), label: obj["label"] as? String ?? "session", state: state,
-                       since: since, machine: machine)
+                       since: since, machine: machine, group: group)
     }
 }
 
-func aggregate(_ sessions: [Session], now: TimeInterval) -> Light {
-    sessions.map { $0.light(now: now) }.max() ?? .idle
+// what is drawn as one block: a session of its own, or all sessions of one group
+struct Block {
+    let group: String?  // nil: a session of its own
+    var members: [Session]
+    // a group is red while any member waits, else cyan while any works, green when all are finished, and gone once the
+    // last finish has faded
+    func light(now: TimeInterval) -> Light { dotLight(members.map { $0.light(now: now) }) }
+    // since when, for the order within a state: the longest of the members in the block's state, for a finished group
+    // the last finish
+    func since(now: TimeInterval) -> TimeInterval {
+        let light = light(now: now)
+        let times = members.filter { $0.light(now: now) == light }.map(\.since)
+        return (light == .done || light == .idle ? times.max() : times.min()) ?? 0
+    }
+    var id: String { group ?? members[0].id }
 }
 
-// the one dot in the menu bar: red while any session waits, else cyan while any still works, green only when every
-// lit session is done. Not the row's first block: a finished session in front would turn the dot green while
-// another is still working.
+func blocks(_ sessions: [Session]) -> [Block] {
+    var out: [Block] = [], at: [String: Int] = [:]
+    for s in sessions {
+        if let g = s.group, let i = at[g] {
+            out[i].members.append(s)
+        } else {
+            if let g = s.group { at[g] = out.count }
+            out.append(Block(group: s.group, members: [s]))
+        }
+    }
+    return out
+}
+
+func aggregate(_ sessions: [Session], now: TimeInterval) -> Light {
+    blocks(sessions).map { $0.light(now: now) }.max() ?? .idle
+}
+
+// the one dot in the menu bar, and a group's block: red while any session waits, else cyan while any still works, green
+// only when every lit session is done. Not the row's first block: a finished session in front would turn the dot green
+// while another is still working.
 func dotLight(_ lights: [Light]) -> Light {
     for l in [Light.waiting, .working, .done] where lights.contains(l) { return l }
     return .idle
@@ -115,17 +169,16 @@ func dotLight(_ lights: [Light]) -> Light {
 
 // most urgent first (waiting, done, working, then faded done), oldest first within a state, the id last so the
 // order never flickers between two reads
-func ordered(_ sessions: [Session], now: TimeInterval) -> [Session] {
-    sessions.sorted {
-        let (a, b) = ($0.light(now: now), $1.light(now: now))
-        if a != b { return a > b }
-        return $0.since != $1.since ? $0.since < $1.since : $0.id < $1.id
-    }
+func ordered(_ blocks: [Block], now: TimeInterval) -> [Block] {
+    blocks.map { (block: $0, light: $0.light(now: now), since: $0.since(now: now)) }.sorted { a, b in
+        if a.light != b.light { return a.light > b.light }
+        return a.since != b.since ? a.since < b.since : a.block.id < b.block.id
+    }.map(\.block)
 }
 
 // the lights drawn as blocks, in row order (faded done ones are not drawn)
 func lit(_ sessions: [Session], now: TimeInterval) -> [Light] {
-    ordered(sessions, now: now).map { $0.light(now: now) }.filter { $0 != .idle }
+    ordered(blocks(sessions), now: now).map { $0.light(now: now) }.filter { $0 != .idle }
 }
 
 // a row: at most `cap` blocks, and how many more there are
@@ -155,11 +208,32 @@ func names(_ sessions: [Session]) -> [String] {
     return zip(sessions, base).map { s, b in count[b, default: 0] > 1 ? "\(b) (\(s.id.prefix(4)))" : b }
 }
 
-// one menu line per session, in row order: "my-project: needs input, 6 min"
-func menuLines(_ sessions: [Session], now: TimeInterval) -> [(light: Light, text: String)] {
-    let rows = ordered(sessions, now: now)
-    return zip(rows, names(rows)).map { s, name in
-        (s.light(now: now), "\(name): \(s.light(now: now).words), \(ago(now - s.since))")
+// a group's counts, "1 needs input, 6 working, 8 finished", without the states no member is in; a faded one is finished
+func counts(_ group: Block, now: TimeInterval) -> String {
+    let words = group.members.map { $0.light(now: now).words }
+    return [Light.waiting, .working, .done].map(\.words).compactMap { w in
+        let n = words.filter { $0 == w }.count
+        return n > 0 ? "\(n) \(w)" : nil
+    }.joined(separator: ", ")
+}
+
+// one menu line per block, in row order: "my-project: needs input, 6 min" for a session, "my-group: 1 needs input, 6
+// working" for a group, and under a group's line one like a session's for each member that waits (`member`)
+func menuLines(_ sessions: [Session], now: TimeInterval) -> [(light: Light, text: String, member: Bool)] {
+    let rows = ordered(blocks(sessions), now: now)
+    let waiting = rows.map { row in  // a group's members that wait, oldest first
+        row.group == nil ? [] : ordered(row.members.filter { $0.light(now: now) == .waiting }
+            .map { Block(group: nil, members: [$0]) }, now: now).map { $0.members[0] }
+    }
+    // only the sessions that get a line of their own count for a name that two share
+    var named = names(zip(rows, waiting).flatMap { $0.group == nil ? $0.members : $1 })[...]
+    func line(_ s: Session, member: Bool) -> (light: Light, text: String, member: Bool) {
+        (s.light(now: now), "\(named.removeFirst()): \(s.light(now: now).words), \(ago(now - s.since))", member)
+    }
+    return zip(rows, waiting).flatMap { row, waiting in
+        guard let group = row.group else { return [line(row.members[0], member: false)] }
+        return [(row.light(now: now), "\(group): \(counts(row, now: now))", false)]
+            + waiting.map { line($0, member: true) }
     }
 }
 
@@ -172,7 +246,7 @@ if selftestAt != nil {
     print(edgeOn ? rowWords(row(lights, cap: edgeMax), empty: "none") : "off")
     print("edge=\(edgeOn ? "top" : "off") bar=\(barStrip ? "strip" : "dot") capture=\(capture ? 1 : 0)"
           + " herdr=\(herdrRemote ? "remote" : "off")")
-    for line in menuLines(sessions, now: now) { print(line.text) }
+    for line in menuLines(sessions, now: now) { print((line.member ? "  " : "") + line.text) }
     exit(0)
 }
 
@@ -373,7 +447,7 @@ final class HerdrRunner: @unchecked Sendable {  // `current` and `busy` only und
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    var lights: [Light] = []  // every session drawn, in row order; each strip takes its own cap of them
+    var lights: [Light] = []  // every block drawn, in row order; each strip takes its own cap of them
     var panels: [NSPanel] = []  // the strip under the menu bar, one per screen
     var laidOut = (blocks: -1, more: -1)  // what the panels were last laid out for
     var phase = 0.0  // animation clock, seconds
@@ -534,7 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    // the menu is rebuilt each time it opens: one line per session in the row's order, then Quit
+    // the menu is rebuilt each time it opens: one line per session or group in the row's order, then Quit
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let now = Date().timeIntervalSince1970
@@ -545,6 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for line in lines {
             let row = menu.addItem(withTitle: line.text, action: nil, keyEquivalent: "")
             row.image = menuBlock(line.light)
+            row.indentationLevel = line.member ? 1 : 0
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
