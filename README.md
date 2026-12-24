@@ -75,10 +75,11 @@ never in the config file, where it would put every session into one group. Pushe
 Claude Code sends `SessionEnd` when a session ends, but not when its process is killed or crashes. So the hook keeps
 the pid and the start time of the session's process in its file: the first process above the hook that is no shell.
 The app does not draw a session whose process is gone, or whose pid belongs to another process by now. The next hook
-call of any session removes its file and takes back its push, and a push still timed for it is not sent.
+call of any session removes its file and takes back its push, and a push still timed for it is not sent. A session
+open in two processes belongs to the one that reported last.
 
 A file without a pid stays until it is 24 hours old: one written by an older version of the hook, one of a session on
-another machine, or one where no such process was found.
+another machine, or one where no such process was found or the system did not answer within a second.
 
 ## Requirements
 
@@ -339,7 +340,8 @@ The light relies on these Claude Code hook events:
 
 Of the hook's input only `session_id` and `cwd` are used (and `agent_light_machine`, which only `herdr.py` sets). The
 input arrives on stdin, is copied into a private file in the state dir (mode 600), parsed from there and deleted at
-once. Besides it, the hook looks up the pid, start time and name of the processes above it (`ps`; `/proc` on Linux).
+once. Besides it, the hook looks up the pid, start time and name of the processes above it (`ps`; `/proc` on Linux),
+for at most a second; without an answer by then nobody counts as gone.
 The hook never prints, always exits 0 and returns in well under a second; a push waits in a detached process.
 
 ## Troubleshooting
@@ -367,6 +369,9 @@ The hook never prints, always exits 0 and returns in well under a second; a push
   version and on how the capture is made; do not count on it to keep the pill out of a recording.
 - The agent is the first process above the hook that is no shell. A hook run through another program that exits right
   after it (a wrapper of your own that is no shell script) makes the session look dead at once.
+- The hook looks for the agent as its first step. An agent killed in the moment before that leaves a file without a pid,
+  which stays for 24 hours; on Linux it can get the pid of the process that adopts orphans (such as a user's service
+  manager) instead, and then stays as long as that one runs, 24 hours at most.
 - A pid means something only on the machine that wrote it: do not share one state dir with a container or another
   machine.
 - A session on another machine shows only through herdr ([above](#sessions-on-other-machines-herdr)); otherwise its

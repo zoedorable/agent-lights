@@ -51,14 +51,14 @@ def stand_in(env, name, body):
     return p
 
 
-def hook(env, event, stdin, cwd=None, **extra):
+def hook(env, event, stdin, cwd=None, limit=1.5, **extra):
     """Runs hook.sh; it must return fast (the waiter is detached), print nothing and exit 0."""
     t = time.monotonic()
     data = stdin if isinstance(stdin, str) else json.dumps(stdin)
     r = subprocess.run(["bash", str(HOOK), event], input=data, capture_output=True, text=True,
                        env={**env, **extra}, timeout=10, cwd=cwd)
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
-    assert time.monotonic() - t < 1.5
+    assert time.monotonic() - t < limit
     return r
 
 
@@ -637,6 +637,70 @@ def test_resumed_after_a_crash_is_a_new_stretch(env, agents):
     assert state(env, "s")["pid"] == os.getpid() and state(env, "s")["since"] > 1000000000
 
 
+def test_same_state_from_another_process(env, tmp_path, agents):
+    """One session open in two live processes: the file is the last one's, in the same stretch with its one push, and
+    the first one's end does not end it."""
+    e, log = push_env(env, tmp_path)
+    mark(e)
+    first = agents(e, "waiting", "s")
+    since = int(time.time()) - 100
+    assert wait_for(lambda: lines(log) == ["push cc-test-s"])
+    rewrite(e, "s", since=since)
+    second = agents(e, "waiting", "s")
+    assert (state(e, "s")["pid"], state(e, "s")["since"]) == (second.pid, since)
+    kill(first)
+    hook(e, "working", {"session_id": "other"})
+    assert state(e, "s")["state"] == "waiting"
+    time.sleep(1.2)
+    assert lines(log) == ["push cc-test-s"]
+
+
+def test_same_state_adds_a_pid_that_was_missing(env):
+    hook(env, "working", {"session_id": "s"})
+    p = sdir(env) / "s.json"
+    p.write_text('{"state":"working","since":1000000000,"label":"y"}\n')
+    hook(env, "working", {"session_id": "s"})
+    assert (state(env, "s")["pid"], state(env, "s")["since"]) == (os.getpid(), 1000000000)
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_file_written_during_the_clean_up_is_kept(env, agents, newer):
+    """The session is resumed between the look at its file and the removal; with `newer`, it changes its state once
+    more while the clean-up has the file."""
+    mark(env)
+    kill(agents(env, "waiting", "dead"))
+    f = sdir(env) / "dead.json"
+    resumed = f'{{"state":"working","since":{int(time.time())},"pid":{os.getpid()},"started":"x","label":"y"}}'
+    after = resumed.replace("working", "done")
+    stand_in(env, "mv", f"""for a; do
+  case "$a" in */dead.json) src=1 ;; */.dead.gone.*) [ -z "$src" ] || aside=1 ;; esac
+done
+[ -z "$aside" ] || printf '%s\\n' '{resumed}' > '{f}'
+/bin/mv "$@"
+[ -z "$aside" ] || [ -z '{newer or ""}' ] || printf '%s\\n' '{after}' > '{f}'""")
+    hook(env, "working", {"session_id": "s"})
+    assert f.read_text() == (after if newer else resumed) + "\n"
+    assert [p.name for p in sdir(env).iterdir() if p.name.startswith(".")] == [MARKER]
+
+
+def test_agent_that_dies_while_its_hook_runs(env):
+    """Its process is looked up before the input is read, so the file has it, and the next hook call removes it."""
+    mark(env)
+    code = ("import subprocess, sys, time\nsubprocess.Popen(['bash', sys.argv[1], 'waiting'])\ntime.sleep(60)")
+    p = subprocess.Popen([sys.executable, "-c", code, str(HOOK)], stdin=subprocess.PIPE, env=env)
+    try:
+        assert wait_for(lambda: any("agent" in f.read_text() for f in sdir(env).glob(".look.tmp.*")))
+        kill(p)
+        p.stdin.write(b'{"session_id": "dead", "cwd": "/x/y"}')
+    finally:
+        p.kill()
+        p.stdin.close()
+    assert wait_for(lambda: state(env, "dead"))
+    assert state(env, "dead")["pid"] == p.pid
+    hook(env, "working", {"session_id": "s"})
+    assert state(env, "dead") is None
+
+
 def test_no_push_for_a_dead_session(env, tmp_path, agents):
     e, log = push_env(env, tmp_path)
     p = agents(e, "waiting", "dead")
@@ -655,6 +719,47 @@ def test_nobody_is_dead_when_ps_does_not_answer(env, agents):
     hook(env, "working", {"session_id": "s", "cwd": "/x/y"})
     assert state(env, "dead")["state"] == "waiting"
     assert set(state(env, "s")) == {"state", "since", "label"}  # and a session without a pid is as good as before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ps is used on macOS only")
+def test_ps_that_hangs(env, tmp_path, agents):
+    """All lookups of one call together get about 1 s, then the ps is ended and it is as if it had failed."""
+    mark(env)
+    kill(agents(env, "waiting", "dead"))
+    pids = tmp_path / "ps-pids"
+    stand_in(env, "ps", f"echo $$ >> '{pids}'\nexec sleep 20")
+    hook(env, "working", {"session_id": "s", "cwd": "/x/y"}, limit=3)
+    hook(env, "working", {"session_id": "s", "cwd": "/x/y"}, limit=3)
+    assert state(env, "dead")["state"] == "waiting"
+    assert set(state(env, "s")) == {"state", "since", "label"}
+    assert len(lines(pids)) == 2  # one each, not one more per ancestor
+    for pid in lines(pids):
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+    assert [p.name for p in sdir(env).iterdir() if p.name.startswith(".")] == [MARKER]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ps is used on macOS only")
+def test_slow_ps_calls_share_one_limit(env, tmp_path):
+    """Three shells above the hook, so four lookups of 0.7 s each."""
+    stand_in(env, "ps", "sleep 0.7\nexec /bin/ps \"$@\"")
+    cmd = f"bash '{HOOK}' working; :"
+    for i in range(3):
+        (tmp_path / f"w{i}.sh").write_text(cmd + "\n")
+        cmd = f"sh '{tmp_path}/w{i}.sh'; :"
+    t = time.monotonic()
+    subprocess.run(["sh", "-c", cmd], input='{"session_id": "s"}', text=True, env=env, timeout=10)
+    assert time.monotonic() - t < 2.6 and set(state(env, "s")) == {"state", "since", "label"}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ps is used on macOS only")
+def test_nobody_is_dead_when_ps_stops_halfway(env):
+    """An answer that is cut off names this script's own process, but not all others."""
+    mark(env)
+    hook(env, "waiting", {"session_id": "alive"})
+    stand_in(env, "ps", "/bin/ps \"$@\" | grep -v pytest | grep -v '^ *" + str(os.getpid()) + " '\nkill -9 $$")
+    hook(env, "working", {"session_id": "s"})
+    assert state(env, "alive")["state"] == "waiting"
 
 
 # the herdr reader (herdr.py): a stand-in herdr first on PATH answers from files; the reader feeds hook.sh
