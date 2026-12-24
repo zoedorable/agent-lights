@@ -63,14 +63,21 @@ push_key() {
   printf '%s-%s' "${k:-cc}" "$s"
 }
 
-# {label}: the folder name reduced to [A-Za-z0-9._-] (anything else -, a run of - as one, no leading - so the
-# receiving command cannot take it for an option), at most 40 characters, `session` when nothing is left. Safe
-# inside the push command's quotes in the local shell and in a remote shell behind ssh, whatever the folder is called.
-safe_label() {
+# a name reduced to [A-Za-z0-9._-] (anything else -, a run of - as one, no leading -), at most 40 characters; empty
+# when nothing is left
+safe_name() {
   local l
   l=$(printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | tr -s '-')
   while [ "${l#-}" != "$l" ]; do l="${l#-}"; done
-  l="${l:0:40}"
+  printf '%s' "${l:0:40}"
+}
+
+# {label}: the folder name as a safe_name (no leading -, so the receiving command cannot take it for an option),
+# `session` when nothing is left. Safe inside the push command's quotes in the local shell and in a remote shell behind
+# ssh, whatever the folder is called.
+safe_label() {
+  local l
+  l=$(safe_name "$1")
   printf '%s' "${l:-session}"
 }
 
@@ -319,7 +326,9 @@ case "$sid" in
     IFS=$'\t' read -r pid started < <(agent; echo)
     [ -z "$started" ] || proc=",\"pid\":$pid,\"started\":\"$started\""
     # from the environment only, never the config file, which would put every session into one group
-    [ -z "${AGENT_LIGHT_GROUP:-}" ] || more=",\"group\":\"$(safe_label "$AGENT_LIGHT_GROUP")\"" ;;
+    group=""
+    [ -z "${AGENT_LIGHT_GROUP:-}" ] || group=$(safe_name "$AGENT_LIGHT_GROUP")
+    [ -z "$group" ] || more=",\"group\":\"$group\"" ;;
 esac
 # a remote session's machine, escaped like the label; local sessions have none
 machine=$(printf '%s' "$machine" | LC_ALL=C tr -d '\000-\037')

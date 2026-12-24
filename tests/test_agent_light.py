@@ -520,7 +520,7 @@ def test_log_is_capped(env):
     ("Night build (2)", "Night-build-2-"),
     ("-rf", "rf"),
     ("x" * 50, "x" * 40),
-    ("ü", "session"),
+    ("session", "session"),
     ('a","state":"waiting', "a-state-waiting"),  # cannot add to the file
     ("a'; touch pwned; '$(touch pwned)`touch pwned`\n\\", "a-touch-pwned-touch-pwned-touch-pwned-"),
 ])
@@ -529,6 +529,13 @@ def test_group_from_the_environment_reduced_like_a_label(env, tmp_path, name, wa
     got = state(env, "s")
     assert (got["group"], got["state"], got["label"]) == (want, "working", "y")
     assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize("name", ["ü", "夜間", "夜", " - "])
+def test_no_group_when_nothing_is_left_of_the_name(env, name):
+    """Not the label's `session`, which would make one group of all such names."""
+    hook(env, "working", {"session_id": "s", "cwd": "/x/y"}, AGENT_LIGHT_GROUP=name)
+    assert set(state(env, "s")) == {"state", "since", "label", "pid", "started"}
 
 
 def test_no_group_without_the_variable(env):

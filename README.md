@@ -63,8 +63,9 @@ nightly-build: 1 needs input, 6 working, 8 finished
     my-project: needs input, 6 min
 ```
 
-The name is reduced as `{label}` is (see [The push](#the-push)): `[A-Za-z0-9._-]`, at most 40 characters. A
-session's group is written with its next change of state. What a session starts inherits its environment, so a
+The name is reduced as `{label}` is (see [The push](#the-push)): `[A-Za-z0-9._-]`, at most 40 characters. Names that
+are the same after that are one group, and a name of which nothing is left (one in Japanese, for example) is no
+group. A session's group is written with its next change of state. What a session starts inherits its environment, so a
 `claude` started from a session of the group is in the group too. The variable counts only in a session's environment,
 never in the config file, where it would put every session into one group. Pushes stay per session, and sessions
 [on other machines](#sessions-on-other-machines-herdr) are never in a group.
